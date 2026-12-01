@@ -35,22 +35,22 @@
    :session-id "predecessor-session" :created-at 10.0 :purged-at 20.0))
 
 (defun magnus-test-forget-replacement--successor (directory &optional id name)
-  "Return a staged, ready successor fixture in DIRECTORY.
+  "Return a fresh dormant successor fixture in DIRECTORY.
 Optional ID and NAME make collision fixtures concise."
   (magnus-instance--create
    :id (or id "successor-id") :name (or name "swift-hare")
-   :directory directory :provider 'codex :kind 'interactive :status 'running
-   :session-id "successor-session" :created-at 30.0
-   :memory-parent-id "predecessor-id"))
+   :directory directory :provider 'codex :kind 'interactive :status 'stopped
+   :session-id nil :buffer nil :created-at 30.0
+   :predecessor-id "predecessor-id"))
 
 (defun magnus-test-forget-replacement--unrelated
     (directory id name &optional parent)
   "Return an unrelated stopped fixture in DIRECTORY with ID and NAME.
-PARENT, when non-nil, is its memory parent."
+PARENT, when non-nil, is its predecessor."
   (magnus-instance--create
    :id id :name name :directory directory :provider 'codex
    :kind 'interactive :status 'stopped :session-id (concat id "-session")
-   :created-at 5.0 :memory-parent-id parent))
+   :created-at 5.0 :predecessor-id parent))
 
 (defun magnus-test-forget-replacement--home (instance)
   "Return INSTANCE's managed project home."
@@ -63,7 +63,7 @@ PARENT, when non-nil, is its memory parent."
 
 (cl-defmacro magnus-test-forget-replacement--fixture
     ((root project source successor) &rest body)
-  "Run BODY with a real SOURCE home and staged SUCCESSOR in PROJECT."
+  "Run BODY with a real SOURCE home and dormant SUCCESSOR in PROJECT."
   (declare (indent 1) (debug ((symbolp symbolp symbolp symbolp) body)))
   `(magnus-test-forget-replacement--isolated
      (let* ((,root (make-temp-file "magnus-forget-replacement-" t))
@@ -89,11 +89,6 @@ PARENT, when non-nil, is its memory parent."
              ,@body)
          (delete-directory ,root t)))))
 
-(defun magnus-test-forget-replacement--ready-p
-    (expected-source expected-successor source successor)
-  "Confirm exact SOURCE and SUCCESSOR against EXPECTED-SOURCE pair."
-  (and (eq source expected-source) (eq successor expected-successor)))
-
 (ert-deftest magnus-forget-replacement-commits-one-authoritative-registry ()
   (magnus-test-forget-replacement--fixture (root project source successor)
     (let* ((unrelated
@@ -101,9 +96,7 @@ PARENT, when non-nil, is its memory parent."
              project "other-id" "keen-owl"))
            (real-save (symbol-function 'magnus-persistence-save))
            snapshots
-           (readiness-checks 0)
-           (changed 0)
-           deleted-materializations)
+           (changed 0))
       (setq magnus-instances (list source unrelated)
             magnus-instances-changed-hook
             (list (lambda () (cl-incf changed))))
@@ -112,26 +105,29 @@ PARENT, when non-nil, is its memory parent."
                    (push (mapcar #'magnus-instance-id magnus-instances)
                          snapshots)
                    (funcall real-save)))
-                ((symbol-function 'magnus-memory-delete-materialization)
-                 (lambda (instance-id)
-                   (push instance-id deleted-materializations)))
                 ((symbol-function 'magnus-coord-reconcile) #'ignore))
         (should
          (eq (magnus-forget-replace-archived-instance
-              source successor
-              :readiness-p
-              (lambda (given-source given-successor)
-                (cl-incf readiness-checks)
-                (magnus-test-forget-replacement--ready-p
-                 source successor given-source given-successor)))
+              source successor)
              successor)))
       (should (equal magnus-instances (list successor unrelated)))
       (should (equal (magnus-test-forget-replacement--disk-ids)
                      '("successor-id" "other-id")))
       (should (= changed 1))
-      (should (= readiness-checks 1))
-      (should (equal deleted-materializations '("predecessor-id")))
+      (should (eq (magnus-instance-status successor) 'stopped))
+      (should-not (magnus-instance-buffer successor))
+      (should-not (magnus-instance-session-id successor))
       (should (file-directory-p (magnus-forget-record-directory source)))
+      (should (equal (magnus-forget-record-names project) '("calm-owl")))
+      (let ((summary (magnus-forget-predecessor-summary successor)))
+        (should (equal (plist-get summary :id) "predecessor-id"))
+        (should (equal (plist-get summary :name) "calm-owl"))
+        (should (eq (plist-get summary :provider) 'claude))
+        (should (numberp (plist-get summary :forgotten-at))))
+      (should
+       (equal (mapcar #'magnus-instance-id
+                      (magnus-forget-predecessor-lineage successor))
+              '("predecessor-id")))
       (should-not
        (file-exists-p (magnus-test-forget-replacement--home source)))
       (should-not
@@ -169,7 +165,7 @@ PARENT, when non-nil, is its memory parent."
            ((symbol-function 'magnus-coord-reconcile) #'ignore))
         (should-error
          (magnus-forget-replace-archived-instance
-          source successor :readiness-p (lambda (_source _successor) t))
+          source successor)
          :type 'file-error)
         (should failed)
         (should-not forbidden-write)
@@ -182,12 +178,49 @@ PARENT, when non-nil, is its memory parent."
          (file-exists-p (magnus-forget-record-directory source)))
         (should
          (eq (magnus-forget-replace-archived-instance
-              source successor :readiness-p (lambda (_source _successor) t))
+              source successor)
              successor))
         (should (equal (magnus-test-forget-replacement--disk-ids)
                        '("successor-id")))
         (should (file-directory-p
                  (magnus-forget-record-directory source)))))))
+
+(ert-deftest magnus-forget-replacement-record-cleanup-failure-is-incomplete ()
+  "A retained rollback record is recovery evidence, not a clean rollback."
+  (magnus-test-forget-replacement--fixture (root project source successor)
+    (let ((real-write (symbol-function 'magnus-persistence--atomic-write))
+          (real-delete-directory (symbol-function 'delete-directory))
+          (record-directory (magnus-forget-record-directory source)))
+      (setq magnus-instances (list source))
+      (magnus-persistence-save)
+      (cl-letf
+          (((symbol-function 'magnus-persistence--atomic-write)
+            (lambda (file contents)
+              (let ((records (car (read-from-string contents))))
+                (when (cl-find "successor-id" records :test #'equal
+                               :key (lambda (record) (plist-get record :id)))
+                  (signal 'file-error '("injected replacement failure"))))
+              (funcall real-write file contents)))
+           ((symbol-function 'delete-directory)
+            (lambda (directory &optional recursive trash)
+              (if (string= (directory-file-name (expand-file-name directory))
+                           (directory-file-name
+                            (expand-file-name record-directory)))
+                  (signal 'file-error '("injected record cleanup failure"))
+                (funcall real-delete-directory directory recursive trash))))
+           ((symbol-function 'magnus-coord-reconcile) #'ignore))
+        (should-error
+         (magnus-forget-replace-archived-instance
+          source successor)
+         :type 'magnus-forget-rollback-incomplete)
+        (should (equal magnus-instances (list source)))
+        (should (equal (magnus-test-forget-replacement--disk-ids)
+                       '("predecessor-id")))
+        (should (file-directory-p
+                 (magnus-test-forget-replacement--home source)))
+        (should (file-directory-p record-directory))
+        (should (file-regular-p
+                 (expand-file-name "home/memory.md" record-directory)))))))
 
 (ert-deftest magnus-forget-replacement-incomplete-home-rollback-keeps-source-authoritative ()
   "Failed commit and home restore never publish the uncommitted successor."
@@ -208,7 +241,7 @@ PARENT, when non-nil, is its memory parent."
            ((symbol-function 'magnus-coord-reconcile) #'ignore))
         (should-error
          (magnus-forget-replace-archived-instance
-          source successor :readiness-p (lambda (_source _successor) t))
+          source successor)
          :type 'magnus-forget-rollback-incomplete)
         (should (equal magnus-instances (list source)))
         (should (equal (magnus-test-forget-replacement--disk-ids)
@@ -236,7 +269,7 @@ PARENT, when non-nil, is its memory parent."
                            (append magnus-instances (list newcomer))))))
                 ((symbol-function 'magnus-coord-reconcile) #'ignore))
         (magnus-forget-replace-archived-instance
-         source successor :readiness-p (lambda (_source _successor) t)))
+         source successor))
       (should (equal magnus-instances (list successor existing newcomer)))
       (should (equal (magnus-test-forget-replacement--disk-ids)
                      '("successor-id" "existing-id" "newcomer-id"))))))
@@ -252,14 +285,14 @@ PARENT, when non-nil, is its memory parent."
       (setq magnus-instances (list replacement))
       (should-error
        (magnus-forget-replace-archived-instance
-        source successor :readiness-p (lambda (_source _successor) t))
+        source successor)
        :type 'user-error)
       (should (equal magnus-instances (list replacement)))
       (should (file-directory-p
                (magnus-test-forget-replacement--home source)))
       (should-not (file-exists-p (magnus-forget-record-directory source))))))
 
-(ert-deftest magnus-forget-replacement-rejects-unconfirmed-successor-metadata ()
+(ert-deftest magnus-forget-replacement-rejects-invalid-successor-metadata ()
   (magnus-test-forget-replacement--fixture (root project source successor)
     (let ((wrong-parent
            (magnus-test-forget-replacement--successor
@@ -267,40 +300,97 @@ PARENT, when non-nil, is its memory parent."
           (missing-provider
            (magnus-test-forget-replacement--successor
             project "missing-provider-id" "missing-provider"))
-          (missing-session
+          (running
            (magnus-test-forget-replacement--successor
-            project "missing-session-id" "missing-session")))
-      (setf (magnus-instance-memory-parent-id wrong-parent) "someone-else"
+            project "running-id" "running-child"))
+          (sessionful
+           (magnus-test-forget-replacement--successor
+            project "session-id" "session-child"))
+          (bufferful
+           (magnus-test-forget-replacement--successor
+            project "buffer-id" "buffer-child"))
+          (buffer (generate-new-buffer " *magnus-nonfresh-successor*")))
+      (setf (magnus-instance-predecessor-id wrong-parent) "someone-else"
             (magnus-instance-provider missing-provider) nil
-            (magnus-instance-session-id missing-session) nil)
-      (setq magnus-instances (list source))
-      (dolist (candidate (list wrong-parent missing-provider missing-session))
-        (should-error
-         (magnus-forget-replace-archived-instance
-          source candidate :readiness-p (lambda (_source _successor) t))
-         :type 'user-error))
-      (should-error
-       (magnus-forget-replace-archived-instance source successor)
-       :type 'user-error)
-      (should (equal magnus-instances (list source)))
-      (should (file-directory-p
-               (magnus-test-forget-replacement--home source)))
-      (should-not (file-exists-p (magnus-forget-record-directory source))))))
+            (magnus-instance-status running) 'running
+            (magnus-instance-session-id sessionful) "provider-session"
+            (magnus-instance-buffer bufferful) buffer)
+      (unwind-protect
+          (progn
+            (setq magnus-instances (list source))
+            (dolist (candidate
+                     (list wrong-parent missing-provider running sessionful
+                           bufferful))
+              (should-error
+               (magnus-forget-replace-archived-instance source candidate)
+               :type 'user-error))
+            (should (equal magnus-instances (list source)))
+            (should (file-directory-p
+                     (magnus-test-forget-replacement--home source)))
+            (should-not
+             (file-exists-p (magnus-forget-record-directory source))))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))))))
+
+(ert-deftest magnus-forget-replacement-accepts-fresh-sessionless-successor ()
+  "Replacement publishes identity before ordinary provider startup."
+  (magnus-test-forget-replacement--fixture (root project source successor)
+    (setq magnus-instances (list source))
+    (cl-letf (((symbol-function 'magnus-coord-reconcile) #'ignore))
+      (should
+       (eq (magnus-forget-replace-archived-instance
+            source successor)
+           successor)))
+    (should (equal magnus-instances (list successor)))
+    (should (eq (magnus-instance-status successor) 'stopped))
+    (should-not (magnus-instance-buffer successor))
+    (should-not (magnus-instance-session-id successor))))
+
+(ert-deftest magnus-forget-records-preserve-a-linear-successor-chain ()
+  (magnus-test-forget-replacement--fixture (root project source successor)
+    (setq magnus-instances (list source))
+    (cl-letf (((symbol-function 'magnus-coord-reconcile) #'ignore))
+      (magnus-forget-replace-archived-instance
+       source successor)
+      (setf (magnus-instance-status successor) 'purged
+            (magnus-instance-purged-at successor) 40.0)
+      (make-directory (magnus-test-forget-replacement--home successor) t)
+      (with-temp-file
+          (expand-file-name
+           "memory.md" (magnus-test-forget-replacement--home successor))
+        (insert "Successor memory.\n"))
+      (let ((grandchild
+             (magnus-instance--create
+              :id "grandchild-id" :name "bright-fox" :directory project
+              :provider 'claude :kind 'interactive :status 'stopped
+              :created-at 50.0 :predecessor-id "successor-id")))
+        (magnus-forget-replace-archived-instance
+         successor grandchild)
+        (should
+         (equal (mapcar #'magnus-instance-id
+                        (magnus-forget-predecessor-lineage grandchild))
+                '("successor-id" "predecessor-id")))
+        (should
+         (equal (sort (magnus-forget-record-names project) #'string<)
+                '("calm-owl" "swift-hare")))))))
 
 (ert-deftest magnus-forget-replacement-rejects-replaced-successor-at-boundary ()
   (magnus-test-forget-replacement--fixture (root project source successor)
     (let ((impostor
            (magnus-test-forget-replacement--successor
-            project "successor-id" "impostor")))
+            project "successor-id" "impostor"))
+          (real-move (symbol-function 'magnus-forget--move-home))
+          mutated)
       (setq magnus-instances (list source))
-      (should-error
-       (magnus-forget-replace-archived-instance
-        source successor
-        :readiness-p
-        (lambda (_source _successor)
-          (push impostor magnus-instances)
-          t))
-       :type 'user-error)
+      (cl-letf (((symbol-function 'magnus-forget--move-home)
+                 (lambda (plan)
+                   (funcall real-move plan)
+                   (unless mutated
+                     (setq mutated t)
+                     (push impostor magnus-instances)))))
+        (should-error
+         (magnus-forget-replace-archived-instance source successor)
+         :type 'user-error))
       (should (memq source magnus-instances))
       (should (memq impostor magnus-instances))
       (should-not (memq successor magnus-instances))
@@ -308,20 +398,23 @@ PARENT, when non-nil, is its memory parent."
                (magnus-test-forget-replacement--home source)))
       (should-not (file-exists-p (magnus-forget-record-directory source))))))
 
-(ert-deftest magnus-forget-replacement-rejects-boundary-parent-claim ()
+(ert-deftest magnus-forget-replacement-rejects-boundary-predecessor-claim ()
   (magnus-test-forget-replacement--fixture (root project source successor)
     (let ((intruder
            (magnus-test-forget-replacement--unrelated
-            project "intruder-id" "wise-wren" "predecessor-id")))
+            project "intruder-id" "wise-wren" "predecessor-id"))
+          (real-move (symbol-function 'magnus-forget--move-home))
+          mutated)
       (setq magnus-instances (list source))
-      (should-error
-       (magnus-forget-replace-archived-instance
-        source successor
-        :readiness-p
-        (lambda (_source _successor)
-          (push intruder magnus-instances)
-          t))
-       :type 'user-error)
+      (cl-letf (((symbol-function 'magnus-forget--move-home)
+                 (lambda (plan)
+                   (funcall real-move plan)
+                   (unless mutated
+                     (setq mutated t)
+                     (push intruder magnus-instances)))))
+        (should-error
+         (magnus-forget-replace-archived-instance source successor)
+         :type 'user-error))
       (should (memq source magnus-instances))
       (should (memq intruder magnus-instances))
       (should (file-directory-p
@@ -336,8 +429,7 @@ PARENT, when non-nil, is its memory parent."
                       (lambda (_plans) (error "cleanup exploded"))))
              (should-error
               (magnus-forget-replace-archived-instance
-               source successor
-               :readiness-p (lambda (_source _successor) t))
+               source successor)
               :type 'magnus-forget-committed))))
       (should (string-match-p "cleanup exploded" (error-message-string error))))
     (should (equal magnus-instances (list successor)))
@@ -346,21 +438,6 @@ PARENT, when non-nil, is its memory parent."
     (should-not (file-exists-p
                  (magnus-test-forget-replacement--home source)))
     (should (file-directory-p (magnus-forget-record-directory source)))))
-
-(ert-deftest magnus-forget-replacement-rejects-reused-provider-session ()
-  "A successor cannot claim the predecessor's provider session as new."
-  (magnus-test-forget-replacement--fixture (root project source successor)
-    (setf (magnus-instance-provider successor) 'claude
-          (magnus-instance-session-id successor)
-          (magnus-instance-session-id source))
-    (setq magnus-instances (list source))
-    (should-error
-     (magnus-forget-replace-archived-instance
-      source successor :readiness-p (lambda (_source _successor) t))
-     :type 'user-error)
-    (should (equal magnus-instances (list source)))
-    (should (file-directory-p
-             (magnus-test-forget-replacement--home source)))))
 
 (ert-deftest magnus-forget-reservation-blocks-public-forget-not-replacement ()
   "Only migration's atomic replacement may consume its reserved parent."
@@ -382,13 +459,12 @@ PARENT, when non-nil, is its memory parent."
       (should (equal magnus-instances (list source)))
       (should-error
        (magnus-forget-replace-archived-instance
-        source successor :readiness-p (lambda (_source _successor) t))
+        source successor)
        :type 'user-error)
       (should
        (eq (magnus-forget-replace-archived-instance
             source successor
-            :migration-token token
-            :readiness-p (lambda (_source _successor) t))
+            :migration-token token)
            successor)))
       (should claimed)
       (should (equal magnus-instances (list successor))))))
@@ -424,8 +500,7 @@ PARENT, when non-nil, is its memory parent."
               (should-error
                (magnus-forget-replace-archived-instance
                 source successor
-                :migration-token token
-                :readiness-p (lambda (_source _successor) t))
+                :migration-token token)
                :type 'user-error))
             (should nested-attempted)
             (should (equal magnus-instances (list source)))
@@ -461,8 +536,7 @@ PARENT, when non-nil, is its memory parent."
                  (setq nested-error
                        (should-error
                         (magnus-forget-replace-archived-instance
-                         source intruder
-                         :readiness-p (lambda (_source _successor) t))
+                         source intruder)
                         :type 'user-error)))
                nil t))
             (cl-letf (((symbol-function 'magnus-migrate-active-p)
@@ -477,8 +551,7 @@ PARENT, when non-nil, is its memory parent."
               (should
                (eq (magnus-forget-replace-archived-instance
                     source successor
-                    :migration-token token
-                    :readiness-p (lambda (_source _successor) t))
+                    :migration-token token)
                    successor)))
             (should claimed)
             (should nested-error)

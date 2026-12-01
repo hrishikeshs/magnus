@@ -19,8 +19,8 @@
 (require 'cl-lib)
 (require 'subr-x)
 (require 'magnus-environment)
+(require 'magnus-forget)
 (require 'magnus-instances)
-(require 'magnus-memory)
 
 (declare-function magnus-coord-watched-directories "magnus-coord" ())
 
@@ -28,7 +28,7 @@
 (defvar magnus-review-directory-root)
 (defvar magnus-claude-executable)
 (defvar magnus-codex-executable)
-(defvar magnus-memory-directory)
+(defvar magnus-forgotten-agents-directory)
 
 (cl-defstruct (magnus-doctor-check
                (:constructor magnus-doctor-check--create))
@@ -177,27 +177,27 @@ its parent is the location Magnus needs to create or replace a file in."
             (or directory "<unset>"))))))
    (magnus-instances-list)))
 
-(defun magnus-doctor--memory-lineage-checks ()
-  "Return read-only ancestry diagnostics for migrated agents."
+(defun magnus-doctor--predecessor-lineage-checks ()
+  "Return read-only predecessor diagnostics for successor agents."
   (delq
    nil
    (mapcar
     (lambda (instance)
-      (when-let ((parent
-                  (magnus-instance-effective-memory-parent-id instance)))
+      (when (magnus-instance-effective-predecessor-id instance)
         (let ((id (intern
-                   (concat "memory-lineage-"
+                   (concat "predecessor-lineage-"
                            (magnus-instance-id instance)))))
           (condition-case err
-              (let ((lineage (magnus-memory-lineage parent)))
+              (let ((lineage
+                     (magnus-forget-predecessor-lineage instance)))
                 (magnus-doctor--check
                  id 'ok
-                 (format "Agent %s has a valid %d-generation memory lineage"
+                 (format "Agent %s has a valid %d-generation predecessor lineage"
                          (magnus-instance-name instance) (length lineage))))
             (error
              (magnus-doctor--check
               id 'error
-              (format "Agent %s has broken inherited memory"
+              (format "Agent %s has broken predecessor history"
                       (magnus-instance-name instance))
               (error-message-string err)))))))
     (magnus-instances-list))))
@@ -301,14 +301,14 @@ its parent is the location Magnus needs to create or replace a file in."
          (expand-file-name "~/.magnus/reviews"))
        "Review storage" t)
       (magnus-doctor--storage-check
-       'memory
-       (if (and (boundp 'magnus-memory-directory)
-                (stringp magnus-memory-directory))
-           magnus-memory-directory
-         (expand-file-name "~/.magnus/memory"))
-       "Inherited-memory storage" t))
+       'forgotten-agents
+       (if (and (boundp 'magnus-forgotten-agents-directory)
+                (stringp magnus-forgotten-agents-directory))
+           magnus-forgotten-agents-directory
+         (expand-file-name "~/.magnus/forgotten-agents"))
+       "Forgotten-agent storage" t))
      (magnus-doctor--instance-checks)
-     (magnus-doctor--memory-lineage-checks)
+     (magnus-doctor--predecessor-lineage-checks)
      (magnus-doctor--coordination-checks))))
 
 (defun magnus-doctor--severity-face (severity)

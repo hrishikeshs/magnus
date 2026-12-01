@@ -155,36 +155,36 @@
         (should (string-match-p "archived agent"
                                 (magnus-doctor-check-detail check)))))))
 
-(ert-deftest magnus-doctor-validates-inherited-memory-lineage ()
+(ert-deftest magnus-doctor-validates-predecessor-lineage ()
   (let ((instance
          (magnus-instance--create
           :id "child" :name "keen-owl" :directory "/project"
-          :memory-parent-id "parent")))
+          :predecessor-id "parent")))
     (cl-letf (((symbol-function 'magnus-instances-list)
                (lambda () (list instance)))
-              ((symbol-function 'magnus-memory-lineage)
-               (lambda (parent)
-                 (should (equal parent "parent"))
-                 (list '(:id "parent")))))
-      (let ((check (car (magnus-doctor--memory-lineage-checks))))
+              ((symbol-function 'magnus-forget-predecessor-lineage)
+               (lambda (given)
+                 (should (eq given instance))
+                 (list (magnus-instance--create :id "parent")))))
+      (let ((check (car (magnus-doctor--predecessor-lineage-checks))))
         (should (eq (magnus-doctor-check-severity check) 'ok))
         (should (string-match-p "1-generation"
                                 (magnus-doctor-check-summary check)))))))
 
-(ert-deftest magnus-doctor-reports-broken-inherited-memory ()
+(ert-deftest magnus-doctor-reports-broken-predecessor-history ()
   (let ((instance
          (magnus-instance--create
           :id "child" :name "keen-owl" :directory "/project"
-          :memory-parent-id "missing-parent")))
+          :predecessor-id "missing-parent")))
     (cl-letf (((symbol-function 'magnus-instances-list)
                (lambda () (list instance)))
-              ((symbol-function 'magnus-memory-lineage)
-               (lambda (_parent) (error "Missing parent node"))))
-      (let ((check (car (magnus-doctor--memory-lineage-checks))))
+              ((symbol-function 'magnus-forget-predecessor-lineage)
+               (lambda (_instance) (error "Missing predecessor record"))))
+      (let ((check (car (magnus-doctor--predecessor-lineage-checks))))
         (should (eq (magnus-doctor-check-severity check) 'error))
-        (should (string-match-p "broken inherited memory"
+        (should (string-match-p "broken predecessor history"
                                 (magnus-doctor-check-summary check)))
-        (should (string-match-p "Missing parent"
+        (should (string-match-p "Missing predecessor"
                                 (magnus-doctor-check-detail check)))))))
 
 (ert-deftest magnus-doctor-reports-missing-git-as-an-error ()

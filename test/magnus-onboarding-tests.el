@@ -202,5 +202,29 @@
     (should (string-match-p "display name in the shared coordination file"
                             prompt))))
 
+(ert-deftest magnus-onboarding-does-not-auto-append-durable-handoff ()
+  "Onboarding stays generic; the ordinary fresh-start path owns handoff delivery."
+  (let* ((directory (make-temp-file "magnus-onboarding-continuity-" t))
+         (instance
+          (magnus-test-onboarding--instance
+           "successor-id" "keen-owl" directory 'codex))
+         (handoff
+          (concat "Continue swift-wolf's work. Their first-person memory is "
+                  "at /tmp/predecessor-memory.md."))
+         (file (magnus-onboarding-handoff-path instance)))
+    (unwind-protect
+        (progn
+          (make-directory (file-name-directory file) t)
+          (with-temp-file file (insert handoff))
+          (should (equal
+                   file
+                   (expand-file-name
+                    ".claude/agents/keen-owl/handoff.md" directory)))
+          (should-not
+           (string-match-p
+            (regexp-quote handoff)
+            (magnus-onboarding-prompt instance))))
+      (delete-directory directory t))))
+
 (provide 'magnus-onboarding-tests)
 ;;; magnus-onboarding-tests.el ends here

@@ -65,15 +65,13 @@ Reject a stale transient instead of migrating a replacement identity."
 
 (defun magnus-transient--migration-default-provider (&optional instance)
   "Return the default destination provider for INSTANCE."
-  (magnus-provider-migration-default-destination
-   (or (magnus-instance-provider
-        (or instance (magnus-transient--migration-source)))
-       'claude)))
+  (magnus-migrate--default-provider
+   (or instance (magnus-transient--migration-source))))
 
 (defun magnus-transient--migration-provider-choices ()
-  "Return registered migration-capable provider names."
+  "Return ordinary interactive provider names."
   (mapcar #'symbol-name
-          (magnus-provider-migration-capable-providers)))
+          (magnus-migrate-destination-providers)))
 
 (defun magnus-transient--migration-heading ()
   "Describe the immutable source selected for migration."
@@ -84,12 +82,12 @@ Reject a stale transient instead of migrating a replacement identity."
 
 (defun magnus-transient--migration-options-heading ()
   "Describe migration defaults for the selected source."
-  (format "Destination (default: %s provider, provider-default model and effort)"
+  (format "Destination (default: %s; uses its ordinary configured model)"
           (magnus-transient--migration-default-provider)))
 
 (defun magnus-transient--migration-action-description ()
   "Describe the migration action and its terminal predecessor lifecycle."
-  "Migrate memories and permanently retire predecessor")
+  "Continue its work and permanently retire predecessor")
 
 ;;;###autoload
 (defun magnus-migrate-dispatch ()
@@ -99,10 +97,9 @@ Reject a stale transient instead of migrating a replacement identity."
          (or (magnus-status--get-instance-at-point)
              (magnus-status--selection-error
               "an agent row" "migrate it into a new identity"))))
-    (magnus-provider-require-migration-capable
-     (or (magnus-instance-provider instance) 'claude))
-    (unless (magnus-provider-migration-capable-providers)
-      (user-error "No registered provider supports complete memory migration"))
+    (magnus-migrate--validate-source instance)
+    (unless (magnus-migrate-destination-providers)
+      (user-error "No ordinary interactive provider is available"))
     (setq magnus-transient--migration-context
           (list :instance instance
                 :id (magnus-instance-id instance)
@@ -257,15 +254,13 @@ review actions."
 ;;; Provider migration
 
 (transient-define-prefix magnus-migrate-menu ()
-  "Replace one agent with a fresh identity carrying its memory lineage."
+  "Continue one agent's work with a fresh provider identity."
   [1 :description magnus-transient--migration-heading
    (1 "RET" magnus-transient-migrate
     :description magnus-transient--migration-action-description)]
   [1 :description magnus-transient--migration-options-heading
    (1 "p" "Provider" "--provider="
-    :choices #'magnus-transient--migration-provider-choices)
-   (1 "m" "Model" "--model=")
-   (1 "e" "Effort" "--effort=")])
+    :choices #'magnus-transient--migration-provider-choices)])
 
 (defun magnus-transient-migrate ()
   "Run the migration described by `magnus-migrate-menu'."
@@ -273,28 +268,18 @@ review actions."
   (let* ((source (magnus-transient--migration-source))
          (arguments (transient-args 'magnus-migrate-menu))
          (provider-name (transient-arg-value "--provider=" arguments))
-         (model (transient-arg-value "--model=" arguments))
-         (effort-name (transient-arg-value "--effort=" arguments))
          (provider (if provider-name
                        (intern provider-name)
                      (magnus-transient--migration-default-provider source)))
-         (effort effort-name)
          (name (magnus-instance-name source)))
     (if (yes-or-no-p
          (format
-          (concat "Migrate %s into a fresh %s agent%s? "
+          (concat "Continue %s's work with a fresh %s agent? "
                   "%s will be permanently retired and cannot be resumed. ")
           name provider
-          (if (and model (not (string-empty-p model)))
-              (format " using %s" model)
-            "")
           name))
         (progn
-          (magnus-migrate
-           source
-           :provider provider
-           :model (and model (not (string-empty-p model)) model)
-           :effort effort)
+          (magnus-migrate source :provider provider)
           (setq magnus-transient--migration-context nil)
           (magnus-status-refresh))
       (setq magnus-transient--migration-context nil)

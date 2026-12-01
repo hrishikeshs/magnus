@@ -138,6 +138,209 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
         (when (buffer-live-p buffer)
           (kill-buffer buffer))))))
 
+(ert-deftest magnus-process-start-fresh-uses-ordinary-provider-and-forwards-message ()
+  (magnus-test-process-lifecycle--isolated
+    (let* ((directory (make-temp-file "magnus-fresh-start-" t))
+           (instance
+            (magnus-instances-create directory "keen-owl" 'fixture-provider))
+           (magnus-provider--registry
+            (copy-hash-table magnus-provider--registry))
+           buffer process started received-message)
+      (unwind-protect
+          (progn
+            (setq magnus-instances (list instance))
+            (magnus-provider-register
+             'fixture-provider
+             (list
+              (cons 'start
+                    (lambda (candidate &optional message)
+                      (setq started candidate
+                            received-message message
+                            buffer (generate-new-buffer
+                                    " *magnus-fresh-successor*")
+                            process
+                            (make-pipe-process
+                             :name (generate-new-buffer-name
+                                    "magnus-fresh-successor")
+                             :buffer buffer :noquery t))
+                      (magnus-process--record-transaction-runtime buffer process)
+                      (magnus-instances-update
+                       candidate :buffer buffer :status 'running)
+                      buffer))
+              (cons 'running-p (lambda (_candidate) nil))
+              (cons 'stop #'ignore)))
+            (should
+             (eq (magnus-process-start-fresh
+                  instance "Read the predecessor memory before continuing.")
+                 instance))
+            (should (eq started instance))
+            (should (equal received-message
+                           "Read the predecessor memory before continuing."))
+            (should (eq (magnus-instances-get (magnus-instance-id instance))
+                        instance))
+            (should (eq (magnus-instance-buffer instance) buffer))
+            (should (eq (get-buffer-process buffer) process))
+            (should (process-live-p process))
+            (should (eq (magnus-instance-status instance) 'running))
+            (should-not (magnus-instance-session-id instance)))
+        (when (process-live-p process)
+          (delete-process process))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))
+        (delete-directory directory t)))))
+
+(ert-deftest magnus-process-start-fresh-failure-cleans-exact-runtime ()
+  (magnus-test-process-lifecycle--isolated
+    (let* ((directory (make-temp-file "magnus-fresh-failure-" t))
+           (instance
+            (magnus-instances-create directory "keen-owl" 'fixture-provider))
+           (magnus-provider--registry
+            (copy-hash-table magnus-provider--registry))
+           buffer process stopped)
+      (unwind-protect
+          (progn
+            (setq magnus-instances (list instance))
+            (magnus-provider-register
+             'fixture-provider
+             (list
+              (cons 'start
+                    (lambda (candidate &optional _message)
+                      (setq buffer (generate-new-buffer
+                                    " *magnus-fresh-failure*")
+                            process
+                            (make-pipe-process
+                             :name (generate-new-buffer-name
+                                    "magnus-fresh-failure")
+                             :buffer buffer :noquery t))
+                      (magnus-process--record-transaction-runtime buffer process)
+                      (magnus-instances-update
+                       candidate :buffer buffer :status 'running)
+                      (error "injected provider startup failure")))
+              (cons 'running-p (lambda (_candidate) nil))
+              (cons 'stop
+                    (lambda (_candidate &optional _force)
+                      (setq stopped t)))))
+            (should-error
+             (magnus-process-start-fresh instance "handoff")
+             :type 'error)
+            (should stopped)
+            (should-not (process-live-p process))
+            (should-not (buffer-live-p buffer))
+            (should (eq (magnus-instances-get (magnus-instance-id instance))
+                        instance))
+            (should-not (magnus-instance-session-id instance))
+            (should (eq (magnus-instance-status instance) 'stopped))
+            (should-not (magnus-instance-buffer instance)))
+        (when (process-live-p process)
+          (delete-process process))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))
+        (delete-directory directory t)))))
+
+(ert-deftest magnus-process-start-fresh-replays-durable-handoff-after-restart ()
+  (magnus-test-process-lifecycle--isolated
+    (let* ((directory (make-temp-file "magnus-fresh-handoff-" t))
+           (instance
+            (magnus-instances-create directory "keen-owl" 'fixture-provider))
+           (handoff (magnus-onboarding-handoff-path instance))
+           (magnus-provider--registry
+            (copy-hash-table magnus-provider--registry))
+           buffer process received-message)
+      (unwind-protect
+          (progn
+            (make-directory (file-name-directory handoff) t)
+            (with-temp-file handoff
+              (insert "Continue swift-wolf's work from predecessor-memory.md."))
+            (setq magnus-instances (list instance))
+            (magnus-provider-register
+             'fixture-provider
+             (list
+              (cons 'start
+                    (lambda (candidate &optional message)
+                      (setq received-message message
+                            buffer (generate-new-buffer
+                                    " *magnus-fresh-handoff*")
+                            process
+                            (make-pipe-process
+                             :name (generate-new-buffer-name
+                                    "magnus-fresh-handoff")
+                             :buffer buffer :noquery t))
+                      (magnus-process--record-transaction-runtime buffer process)
+                      (magnus-instances-update
+                       candidate :buffer buffer :status 'running)
+                      buffer))
+              (cons 'running-p (lambda (_candidate) nil))
+              (cons 'stop #'ignore)))
+            (magnus-process-start-fresh instance)
+            (should
+             (equal received-message
+                    "Continue swift-wolf's work from predecessor-memory.md."))
+            ;; The handoff is durable: a provider which never captures a
+            ;; resumable session can receive it again after another restart.
+            (should (file-exists-p handoff)))
+        (when (process-live-p process)
+          (delete-process process))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))
+        (delete-directory directory t)))))
+
+(ert-deftest magnus-process-start-fresh-failure-preserves-reentrant-runtime ()
+  (magnus-test-process-lifecycle--isolated
+    (let* ((directory (make-temp-file "magnus-fresh-reentrant-" t))
+           (instance
+            (magnus-instances-create directory "keen-owl" 'fixture-provider))
+           (magnus-provider--registry
+            (copy-hash-table magnus-provider--registry))
+           first-buffer first-process replacement-buffer replacement-process)
+      (unwind-protect
+          (progn
+            (setq magnus-instances (list instance))
+            (magnus-provider-register
+             'fixture-provider
+             (list
+              (cons 'start
+                    (lambda (candidate &optional _message)
+                      (setq first-buffer
+                            (generate-new-buffer " *magnus-first-runtime*")
+                            first-process
+                            (make-pipe-process
+                             :name (generate-new-buffer-name
+                                    "magnus-first-runtime")
+                             :buffer first-buffer :noquery t)
+                            replacement-buffer
+                            (generate-new-buffer
+                             " *magnus-replacement-runtime*")
+                            replacement-process
+                            (make-pipe-process
+                             :name (generate-new-buffer-name
+                                    "magnus-replacement-runtime")
+                             :buffer replacement-buffer :noquery t))
+                      (magnus-process--record-transaction-runtime
+                       first-buffer first-process)
+                      (magnus-instances-update
+                       candidate :buffer first-buffer :status 'running)
+                      ;; Simulate a changed-hook or provider callback installing
+                      ;; a later terminal before this attempt reports failure.
+                      (magnus-instances-update
+                       candidate :buffer replacement-buffer :status 'running)
+                      (error "first startup lost a reentrant race")))
+              (cons 'running-p (lambda (_candidate) nil))
+              (cons 'stop #'ignore)))
+            (should-error (magnus-process-start-fresh instance) :type 'error)
+            (should-not (process-live-p first-process))
+            (should-not (buffer-live-p first-buffer))
+            (should (process-live-p replacement-process))
+            (should (buffer-live-p replacement-buffer))
+            (should (eq (magnus-instance-buffer instance) replacement-buffer))
+            (should (eq (magnus-instance-status instance) 'running)))
+        (dolist (process (list first-process replacement-process))
+          (when (process-live-p process)
+            (delete-process process)))
+        (dolist (buffer (list first-buffer replacement-buffer))
+          (when (buffer-live-p buffer)
+            (kill-buffer buffer)))
+        (delete-directory directory t)))))
+
 (ert-deftest magnus-process-create-rolls-back-registry-add-failure ()
   (magnus-test-process-lifecycle--isolated
     (let ((directory (make-temp-file "magnus-create-registry-" t))
@@ -395,7 +598,7 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
 (ert-deftest magnus-process-create-keeps-successful-acquisition-order ()
   (magnus-test-process-lifecycle--isolated
     (let ((directory (make-temp-file "magnus-create-success-" t))
-          calls)
+          calls buffer process)
       (unwind-protect
           (cl-letf
               (((symbol-function 'magnus-instances-add)
@@ -408,13 +611,32 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                ((symbol-function 'magnus-provider-external-p)
                 (lambda (_instance) t))
                ((symbol-function 'magnus-provider-call)
-                (lambda (_instance operation &rest _arguments)
-                  (push operation calls))))
+                (lambda (instance operation &rest _arguments)
+                  (push operation calls)
+                  (pcase operation
+                    ('running-p nil)
+                    ('start
+                     (setq buffer (generate-new-buffer
+                                   " *magnus-create-success*")
+                           process
+                           (make-pipe-process
+                            :name (generate-new-buffer-name
+                                   "magnus-create-success")
+                            :buffer buffer :noquery t))
+                     (magnus-process--record-transaction-runtime buffer process)
+                     (magnus-instances-update
+                      instance :buffer buffer :status 'running)
+                     buffer)
+                    ('stop nil)))))
             (let ((instance
                    (magnus-process-create directory "healthy" 'fake)))
               (should (eq instance (car magnus-instances)))
               (should (equal (nreverse calls)
                              '(registry coordination start)))))
+        (when (process-live-p process)
+          (delete-process process))
+        (when (buffer-live-p buffer)
+          (kill-buffer buffer))
         (delete-directory directory t)))))
 
 (ert-deftest magnus-process-create-headless-rolls-back-launch-failure ()
@@ -2111,7 +2333,7 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
       (should-not (magnus-instance-buffer instance)))))
 
 (ert-deftest magnus-process-resurrect-rejects-migration-reservation ()
-  "An ordinary resurrection cannot race a private successor birth."
+  "An ordinary resurrection cannot race a reserved succession."
   (magnus-test-process-lifecycle--isolated
     (let ((instance
            (magnus-instances-create default-directory "reserved-parent")))

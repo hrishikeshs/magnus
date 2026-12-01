@@ -64,21 +64,26 @@ returns to the provider session when possible. Agent names are immutable after
 creation; create a new agent when you want a new identity.
 
 Migration is deliberately different from archive and resurrection. `M` opens a
-Transient that selects the destination provider plus an optional model and
-effort. Version 0.2 ships Claude Code and Codex migration adapters and discovers
-any loaded third-party adapter implementing the versioned migration contract.
-Migration capability is all-or-nothing: an adapter must support both exporting
-its own conversation and creating, proving, and resuming a fresh successor.
-This ensures every successor can migrate onward instead of becoming a one-way
-lineage dead end. A successful migration creates a new name, UUID, and
-provider-native session, then permanently retires the predecessor. The
-successor has exactly one immutable `memory-parent`; there is no merge, fork,
-reparent, or second live copy. A failed export or successor startup leaves the
-predecessor in charge.
+Transient that selects a destination provider. Magnus copies the predecessor's
+first-person `memory.md` into a newly named successor's home, atomically retires
+the predecessor in favor of that fresh stopped identity, and then starts it
+through the provider's ordinary interactive lifecycle. The provider's normal
+configured model is used. A launch failure leaves the committed successor
+stopped and retryable.
 
-Status rows show ancestry as `← predecessor [provider]`. The complete lineage
-remains available from Magnus's private memory store even after the predecessor
-leaves the ordinary instance registry.
+The successor stores exactly one immutable predecessor UUID; there is no merge,
+fork, reparent, transcript replay, or second live copy. A handoff-preparation or
+persistence failure before commit leaves the predecessor in charge; provider
+startup is post-commit and leaves the successor stopped on failure. Status rows
+show ancestry as `← predecessor [provider]`, resolved from the predecessor's ordinary
+forgotten-agent record. Repeated successions form a linear chain.
+
+Any loaded third-party adapter with `start`, `running-p`, `send`, `stop`,
+`resume`, and `switch-to` participates automatically. Its ordinary `start`
+operation accepts the same optional initial message used during normal agent
+creation. `trace-file` is optional:
+when it returns an exact safe local trace, the successor's onboarding mentions
+that path as extra texture. The memory handoff remains sufficient on its own.
 
 Forget is deliberately separate from archive. It removes Magnus's live
 registry and resumable-session ownership, moves the complete project-local
@@ -168,7 +173,7 @@ Magnus keeps user state under `~/.magnus/` by default:
 | `~/.magnus/url-cache/` | Fetched context URLs |
 | `~/.magnus/agents-index.el` | Dormant-agent expertise index |
 | `~/.magnus/attention.el` | Learned attention data |
-| `~/.magnus/memory/` | Checksummed predecessor segments and single-parent agent ancestry |
+| `~/.magnus/forgotten-agents/` | Historical agent homes, identity records, and predecessor ancestry |
 
 Active projects may also contain `.magnus-coord.md`, generated instructions at
 `.claude/magnus-instructions.md`, and per-agent memory below

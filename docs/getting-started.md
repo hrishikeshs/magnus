@@ -143,50 +143,45 @@ The typical hands-on loop is:
 Reviews require a Git repository, a clean author worktree, and committed work.
 See [Independent reviews](reviews.md) for the full flow.
 
-## 7. Move memories between providers
+## 7. Continue work with another provider
 
-Put point on a migration-capable agent and press `M` when you want another
-provider, or a different model from the same provider, to continue its work.
-Magnus ships this capability for Claude Code and Codex. Every loaded third-party
-adapter implementing the migration contract appears in the provider choices
-automatically. The menu accepts a destination provider and optional
-provider-defined model and effort strings. Magnus then:
+Put point on an agent and press `M` when you want a fresh agent—possibly from a
+different provider—to continue its work. The predecessor must have a nonempty
+first-person memory at `.claude/agents/NAME/memory.md`. Magnus then:
 
-1. freezes the predecessor's visible text conversation after its exact terminal
-   has stopped;
-2. creates a fresh name and UUID outside the live instance registry;
-3. runs a restricted, read-only birth turn that proves access to the inherited
-   lineage and yields a provider-confirmed resumable session;
-4. resumes that exact session into a private native terminal; and
-5. atomically replaces the predecessor with the successor only while that
-   exact runtime is still alive.
+1. validates the memory and, when available, remembers the exact local session
+   trace as optional context;
+2. stops the predecessor's exact terminal;
+3. copies its memory into a newly named successor's managed home;
+4. atomically archives the predecessor and commits a fresh stopped successor;
+   and
+5. starts that successor through the destination adapter's ordinary `start`
+   operation, passing a concrete first message that names the predecessor and
+   the absolute memory path.
 
-The newborn's transactional first turn is read-only and headless: it reads the
-inherited lineage and returns a one-use receipt stored only in that file. It is
-not registered, so ordinary coordination, presence, attention, persistence,
-and automatic approval code cannot observe it before predecessor retirement.
+The new agent is a successor, not a renamed session or a replayed transcript.
+Magnus does not translate provider history, hidden reasoning, attachments, or
+proprietary session state. The first-person memory is the durable handoff. An
+exact raw trace path, if one exists, is merely a place the successor can skim
+for extra conversational texture.
 
-The new agent is a successor, not a renamed or forked copy. Historical
-authorship stays with the predecessor, while the successor receives the facts,
-commitments, and unfinished work needed to continue. If export or startup
-fails, Magnus restores the predecessor and does not commit the migration.
+If handoff preparation or persistence fails before the swap commits, Magnus
+removes the new home and restores the predecessor. Provider startup happens
+after the durable transition. If it fails, the successor remains stopped and
+can be started by visiting it from `*magnus*`; the retired predecessor is never
+resurrected after commit. A successful transition records one immutable
+predecessor UUID, while the ordinary forgotten-agent archive keeps the
+predecessor's complete home and identity record. Repeated transitions therefore
+form a simple linear ancestry.
 
-Migration preserves visible user and assistant text, including visible
-engineering journals. It refuses migration when it detects a visible image or
-file attachment that it cannot port intact. It cannot recreate a provider's
-hidden reasoning, encrypted state, caches, or proprietary native session
-internals.
-
-The complete contract does not assume JSONL transcripts or UUID session IDs.
-Each migration-capable adapter returns canonical visible events from its native
-storage, validates its own opaque session IDs, runs a restricted fresh birth,
-proves its durable native evidence, and privately resumes that exact session.
-Because every capable adapter implements both halves of the transaction, an
-agent that inherits a lineage can hand it onward in a later migration.
-Only adapters already loaded and registered in Emacs are discoverable—Magnus
-does not scan arbitrary files on `load-path`. A Gemini model exposed through an
-existing capable harness can be selected with the model field; a distinct
-Gemini CLI or internal harness needs its own provider adapter.
+There is no migration-specific provider contract. Claude Code and Codex work
+out of the box. Any already loaded third-party adapter that implements the
+ordinary interactive operations (`start`, `running-p`, `send`, `stop`,
+`resume`, and `switch-to`) appears in the destination menu automatically. Its
+`start` operation must accept Magnus's ordinary optional initial-message
+argument, the same argument used when creating an agent with an initial task.
+The adapter's normal configured model is used. Implementing the optional existing
+`trace-file` operation only enriches the handoff; it is never required.
 
 ## Provider capability summary
 
@@ -195,7 +190,7 @@ Gemini CLI or internal harness needs its own provider adapter.
 | Native interactive `vterm` UI | yes | yes |
 | Durable identity and provider-session resume | yes | when captured |
 | Archive and resurrection | yes | yes |
-| Complete memory migration adapter | yes | yes |
+| Continue work with a fresh provider identity | yes | yes |
 | Shared coordination, attention, and health | yes | yes |
 | Trace viewer | recorded thinking and responses | visible journals and responses |
 | Live process suspend/resume | yes | no |

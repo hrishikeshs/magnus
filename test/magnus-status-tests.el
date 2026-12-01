@@ -483,13 +483,13 @@ ARGUMENTS are passed to `magnus-review--create'."
           (concat "Magnus — n/p navigate · c create Claude · "
                   "X create Codex · ? all actions")))))))
 
-(ert-deftest magnus-status-renders-linear-memory-ancestry-defensively ()
+(ert-deftest magnus-status-renders-predecessor-defensively ()
   (let ((child
          (magnus-instance--create
           :id "child" :name "keen-owl" :directory "/tmp/project"
           :provider 'codex :status 'running :created-at (current-time)
-          :memory-parent-id "parent-agent")))
-    (cl-letf (((symbol-function 'magnus-memory-parent-summary)
+          :predecessor-id "parent-agent")))
+    (cl-letf (((symbol-function 'magnus-forget-predecessor-summary)
                (lambda (_instance)
                  '(:id "parent-agent" :name "swift-wolf"
                    :provider claude))))
@@ -497,7 +497,7 @@ ARGUMENTS are passed to `magnus-review--create'."
        (string-match-p
         (regexp-quote "← swift-wolf [claude]")
         (car (magnus-test-status--render-instance child nil)))))
-    (cl-letf (((symbol-function 'magnus-memory-parent-summary)
+    (cl-letf (((symbol-function 'magnus-forget-predecessor-summary)
                (lambda (_instance) (error "missing node"))))
       (should
        (string-match-p

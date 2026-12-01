@@ -35,9 +35,9 @@
   ;; Keep newly persisted slots at the end so existing accessor offsets remain
   ;; stable when users reload Magnus in a long-lived Emacs.
   (kind 'interactive :documentation "Instance kind: interactive or headless.")
-  (memory-parent-id nil
-                    :documentation
-                    "Immutable ID of the sole agent whose memories were inherited."))
+  (predecessor-id nil
+                  :documentation
+                  "Immutable ID of the sole agent this identity succeeds."))
 
 ;;; Registry
 
@@ -136,15 +136,15 @@ this accessor alone can fall beyond the old vector boundary."
       (or (magnus-instance-kind instance) 'interactive)
     (args-out-of-range 'interactive)))
 
-(defun magnus-instance-effective-memory-parent-id (instance)
-  "Return INSTANCE's immutable memory parent, including hot-reload compatibility.
+(defun magnus-instance-effective-predecessor-id (instance)
+  "Return INSTANCE's immutable predecessor, including hot-reload compatibility.
 Instances created before the ancestry slot existed are lineage roots.  The
 slot is deliberately appended to the struct, so only this accessor can fall
 beyond the boundary of an older live vector."
   (unless (magnus-instance-p instance)
     (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
   (condition-case nil
-      (magnus-instance-memory-parent-id instance)
+      (magnus-instance-predecessor-id instance)
     (args-out-of-range nil)))
 
 (defun magnus-instance-interactive-p (instance)
@@ -239,25 +239,25 @@ Returns the new instance (not yet added to registry)."
    :kind kind
    :status 'stopped))
 
-(defun magnus-instances-create-child
-    (directory name provider memory-parent-id &optional kind)
-  "Create a new migrated identity with exactly one immutable memory parent.
+(defun magnus-instances-create-successor
+    (directory name provider predecessor-id &optional kind)
+  "Create a new identity with exactly one immutable predecessor.
 DIRECTORY, NAME, PROVIDER, and optional KIND have the same meaning as in
-`magnus-instances-create'.  MEMORY-PARENT-ID must be a valid durable Magnus
+`magnus-instances-create'.  PREDECESSOR-ID must be a valid durable Magnus
 identity.  The returned instance is not yet added to the registry."
-  (unless (magnus-instances-valid-id-p memory-parent-id)
-    (user-error "Invalid Magnus memory parent ID: %S" memory-parent-id))
-  (when (cl-find memory-parent-id magnus-instances
-                 :key #'magnus-instance-effective-memory-parent-id
+  (unless (magnus-instances-valid-id-p predecessor-id)
+    (user-error "Invalid Magnus predecessor ID: %S" predecessor-id))
+  (when (cl-find predecessor-id magnus-instances
+                 :key #'magnus-instance-effective-predecessor-id
                  :test #'equal)
-    (user-error "Magnus memory parent %s already has a live successor"
-                memory-parent-id))
+    (user-error "Magnus predecessor %s already has a live successor"
+                predecessor-id))
   (let ((instance (magnus-instances-create directory name provider kind)))
     ;; Creation owns the only public write to this slot.  It is intentionally
     ;; absent from `magnus-instances-update', making reparenting unsupported.
-    (when (equal (magnus-instance-id instance) memory-parent-id)
-      (user-error "A Magnus agent cannot inherit its own memory"))
-    (setf (magnus-instance-memory-parent-id instance) memory-parent-id)
+    (when (equal (magnus-instance-id instance) predecessor-id)
+      (user-error "A Magnus agent cannot succeed itself"))
+    (setf (magnus-instance-predecessor-id instance) predecessor-id)
     instance))
 
 (defun magnus-instances-clear ()
@@ -284,8 +284,8 @@ identity.  The returned instance is not yet added to the registry."
         :previous-session-id (magnus-instance-previous-session-id instance)
         :status (magnus-instance-status instance)
         :purged-at (magnus-instance-purged-at instance)
-        :memory-parent-id
-        (magnus-instance-effective-memory-parent-id instance)))
+        :predecessor-id
+        (magnus-instance-effective-predecessor-id instance)))
 
 (defun magnus-instances-deserialize (plist)
   "Deserialize PLIST to an instance."
@@ -307,7 +307,7 @@ identity.  The returned instance is not yet added to the registry."
    :session-id (plist-get plist :session-id)
    :previous-session-id (plist-get plist :previous-session-id)
    :purged-at (plist-get plist :purged-at)
-   :memory-parent-id (plist-get plist :memory-parent-id)))
+   :predecessor-id (plist-get plist :predecessor-id)))
 
 (provide 'magnus-instances)
 ;;; magnus-instances.el ends here

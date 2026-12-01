@@ -30,6 +30,7 @@
 (defvar magnus-process--headless-instance nil)
 (defvar magnus-process--instance-id nil)
 (defvar magnus-trace--instance nil)
+(defvar read-eval)
 (defvar magnus-forget--allow-migration-reservation nil
   "Non-nil only inside migration's atomic predecessor replacement.")
 
@@ -40,8 +41,6 @@
 (declare-function magnus-coord-forget-instance-state
                   "magnus-coord" (instance))
 (declare-function magnus-health-forget-instance "magnus-health" (instance))
-(declare-function magnus-memory-delete-materialization
-                  "magnus-memory" (instance-id))
 (declare-function magnus-migrate-active-p "magnus-migrate" (instance))
 (declare-function magnus-migrate--claim-replacement
                   "magnus-migrate" (predecessor successor token))
@@ -65,7 +64,7 @@
 
 (define-error
   'magnus-forget-rollback-incomplete
-  "Magnus forget kept the predecessor authoritative but could not restore its home"
+  "Magnus forget kept the predecessor authoritative but rollback cleanup is incomplete"
   'error)
 
 (cl-defstruct (magnus-forget--plan
@@ -74,20 +73,135 @@
   instance source-home staged-home record-directory project-directory
   home-present-p record-created-p home-moved-p)
 
+(defun magnus-forget--project-record-directory (directory)
+  "Return DIRECTORY's forgotten-agent project directory."
+  (unless (and (stringp directory) (file-name-absolute-p directory)
+               (not (file-remote-p directory)))
+    (user-error "Invalid project directory for graveyard path: %S" directory))
+  (expand-file-name
+   (magnus-review-compute-project-hash directory)
+   (directory-file-name
+    (expand-file-name magnus-forgotten-agents-directory))))
+
+(defun magnus-forget-record-directory-for (directory instance-id)
+  "Return INSTANCE-ID's graveyard directory for project DIRECTORY."
+  (unless (magnus-instances-valid-id-p instance-id)
+    (user-error "Invalid Magnus instance ID for graveyard path: %S"
+                instance-id))
+  (expand-file-name
+   instance-id
+   (magnus-forget--project-record-directory directory)))
+
 (defun magnus-forget-record-directory (instance)
   "Return INSTANCE's permanent graveyard directory without creating it."
   (unless (magnus-instance-p instance)
     (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
-  (let ((id (magnus-instance-id instance)))
-    (unless (magnus-instances-valid-id-p id)
-      (user-error "Invalid Magnus instance ID for graveyard path: %S" id))
-    (expand-file-name
-     id
-     (expand-file-name
-      (magnus-review-compute-project-hash
-       (magnus-instance-directory instance))
-      (directory-file-name
-       (expand-file-name magnus-forgotten-agents-directory))))))
+  (magnus-forget-record-directory-for
+   (magnus-instance-directory instance) (magnus-instance-id instance)))
+
+(defun magnus-forget-read-record (directory instance-id)
+  "Read and validate INSTANCE-ID's forgotten record for DIRECTORY.
+Signal when the record is missing, unsafe, corrupt, or belongs to another
+identity.  This is a read-only history boundary; callers rendering optional
+context should catch errors and degrade gracefully."
+  (let* ((root (directory-file-name
+                (expand-file-name magnus-forgotten-agents-directory)))
+         (project-directory
+          (magnus-forget--project-record-directory directory))
+         (record-directory
+          (magnus-forget-record-directory-for directory instance-id))
+         (record-file (expand-file-name "record.el" record-directory))
+         record)
+    (when (or (file-symlink-p root)
+              (file-symlink-p project-directory)
+              (file-symlink-p record-directory)
+              (file-symlink-p record-file))
+      (error "Forgotten-agent record uses a symlink: %s" record-file))
+    (unless (and (file-directory-p record-directory)
+                 (file-regular-p record-file))
+      (error "Forgotten-agent record is unavailable for %s" instance-id))
+    (with-temp-buffer
+      (insert-file-contents record-file)
+      (goto-char (point-min))
+      (let ((read-eval nil))
+        (setq record (read (current-buffer)))
+        (condition-case err
+            (progn
+              (read (current-buffer))
+              (error "Forgotten-agent record contains more than one form"))
+          (end-of-file nil)
+          (error (signal (car err) (cdr err))))))
+    (unless (and (proper-list-p record)
+                 (eq (plist-get record :schema-version)
+                     magnus-forget--record-schema-version)
+                 (equal (plist-get record :project-hash)
+                        (file-name-nondirectory project-directory)))
+      (error "Forgotten-agent record has invalid metadata"))
+    (let* ((serialized (plist-get record :instance))
+           (instance (magnus-persistence--deserialize-record serialized 1)))
+      (unless (equal (magnus-instance-id instance) instance-id)
+        (error "Forgotten-agent record identity mismatch for %s" instance-id))
+      (plist-put (copy-sequence record) :instance instance))))
+
+(defun magnus-forget-predecessor-summary (instance)
+  "Return INSTANCE's immediate forgotten predecessor summary, or nil."
+  (unless (magnus-instance-p instance)
+    (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
+  (when-let ((predecessor-id
+              (magnus-instance-effective-predecessor-id instance)))
+    (let* ((record
+            (magnus-forget-read-record
+             (magnus-instance-directory instance) predecessor-id))
+           (predecessor (plist-get record :instance)))
+      (list :id predecessor-id
+            :name (magnus-instance-name predecessor)
+            :provider (or (magnus-instance-provider predecessor) 'claude)
+            :forgotten-at (plist-get record :forgotten-at)))))
+
+(defun magnus-forget-record-names (directory)
+  "Return safely decoded historical agent names for project DIRECTORY.
+Missing storage is an empty history.  Corrupt individual records are omitted
+with a diagnostic so an old damaged archive cannot prevent a fresh launch."
+  (let ((project-directory
+         (magnus-forget--project-record-directory directory))
+        names)
+    (when (file-symlink-p project-directory)
+      (error "Forgotten-agent project directory uses a symlink: %s"
+             project-directory))
+    (when (file-directory-p project-directory)
+      (dolist (entry (directory-files project-directory nil "\\`[^.]" t))
+        (when (magnus-instances-valid-id-p entry)
+          (condition-case err
+              (let* ((record (magnus-forget-read-record directory entry))
+                     (instance (plist-get record :instance)))
+                (when (magnus-instances-valid-name-p
+                       (magnus-instance-name instance))
+                  (push (magnus-instance-name instance) names)))
+            (error
+             (message "Magnus: skipped unreadable forgotten-agent record %s: %s"
+                      entry (error-message-string err)))))))
+    (delete-dups (nreverse names))))
+
+(defun magnus-forget-predecessor-lineage (instance)
+  "Return INSTANCE's forgotten predecessor chain, newest first.
+Each element is the validated historical `magnus-instance' recorded by the
+ordinary permanent-forget transaction.  Signal on a missing record or cycle."
+  (unless (magnus-instance-p instance)
+    (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
+  (let ((directory (magnus-instance-directory instance))
+        (current (magnus-instance-effective-predecessor-id instance))
+        (seen (make-hash-table :test #'equal))
+        lineage)
+    (while current
+      (when (gethash current seen)
+        (error "Forgotten-agent predecessor cycle at %s" current))
+      (puthash current t seen)
+      (let* ((record (magnus-forget-read-record directory current))
+             (predecessor (plist-get record :instance)))
+        (push predecessor lineage)
+        (setq current
+              (magnus-instance-effective-predecessor-id predecessor))))
+    (nreverse lineage)))
 
 (defun magnus-forget--path-exists-p (path)
   "Return non-nil when PATH exists or is a dangling symbolic link."
@@ -373,20 +487,27 @@ path and every canonical project-home path is absent."
     complete))
 
 (defun magnus-forget--remove-records (plans)
-  "Remove graveyard records created for rolled-back PLANS."
-  (dolist (plan plans)
-    (when (magnus-forget--plan-record-created-p plan)
-      (let ((record (magnus-forget--plan-record-directory plan)))
-        (condition-case err
-            (progn
-              (if (file-symlink-p record)
-                  (delete-file record)
-                (when (file-directory-p record)
-                  (delete-directory record t)))
-              (setf (magnus-forget--plan-record-created-p plan) nil))
-          (error
-           (message "Magnus: could not remove rolled-back record %s: %s"
-                    record (error-message-string err))))))))
+  "Remove graveyard records created for rolled-back PLANS.
+Return non-nil only when every created record is absent afterwards."
+  (let ((complete t))
+    (dolist (plan plans)
+      (when (magnus-forget--plan-record-created-p plan)
+        (let ((record (magnus-forget--plan-record-directory plan)))
+          (condition-case err
+              (progn
+                (cond
+                 ((file-symlink-p record)
+                  (delete-file record))
+                 ((file-directory-p record)
+                  (delete-directory record t))
+                 ((file-exists-p record)
+                  (error "Rolled-back record is not a directory: %s" record)))
+                (setf (magnus-forget--plan-record-created-p plan) nil))
+            (error
+             (setq complete nil)
+             (message "Magnus: could not remove rolled-back record %s: %s"
+                      record (error-message-string err)))))))
+    complete))
 
 (defun magnus-forget--buffer-instance-id (variable)
   "Return durable instance ID held by buffer-local VARIABLE."
@@ -448,10 +569,6 @@ path and every canonical project-home path is absent."
               . ,(lambda () (magnus-coord-forget-instance-state instance)))
              ("expertise index"
               . ,(lambda () (magnus--agents-index-remove directory name)))
-             ("inherited-memory materialization"
-              . ,(lambda ()
-                   (when (fboundp 'magnus-memory-delete-materialization)
-                     (magnus-memory-delete-materialization id))))
              ("terminal and trace buffers"
               . ,(lambda () (magnus-forget--close-instance-buffers instance)))))
         (condition-case err
@@ -499,17 +616,13 @@ path and every canonical project-home path is absent."
   (magnus-persistence-save)
   t)
 
-(defun magnus-forget--validate-staged-successor (predecessor successor)
-  "Validate staged SUCCESSOR metadata for exact PREDECESSOR.
-This checks durable identity and registry ownership only.  Runtime readiness is
-owned by the caller-supplied predicate at the final replacement boundary."
+(defun magnus-forget--validate-successor (predecessor successor)
+  "Validate dormant SUCCESSOR metadata for exact PREDECESSOR."
   (unless (magnus-instance-p successor)
     (signal 'wrong-type-argument (list 'magnus-instance-p successor)))
   (let ((predecessor-id (magnus-instance-id predecessor))
         (successor-id (magnus-instance-id successor))
-        (successor-name (magnus-instance-name successor))
-        (session-id (magnus-instance-session-id successor))
-        (provider (or (magnus-instance-provider successor) 'claude)))
+        (successor-name (magnus-instance-name successor)))
     (unless (and (magnus-instances-valid-id-p successor-id)
                  (magnus-instances-valid-name-p successor-name))
       (user-error "Successor has an unsafe identity: %S / %S"
@@ -517,26 +630,19 @@ owned by the caller-supplied predicate at the final replacement boundary."
     (when (or (equal successor-id predecessor-id)
               (equal successor-name (magnus-instance-name predecessor)))
       (user-error "Successor must have a fresh identity and name"))
-    (unless (equal (magnus-instance-effective-memory-parent-id successor)
+    (unless (equal (magnus-instance-effective-predecessor-id successor)
                    predecessor-id)
-      (user-error "Successor %s does not inherit from predecessor %s"
+      (user-error "Successor %s does not continue predecessor %s"
                   successor-name (magnus-instance-name predecessor)))
     (unless (and (symbolp (magnus-instance-provider successor))
                  (not (null (magnus-instance-provider successor))))
       (user-error "Successor %s has no confirmed provider"
                   successor-name))
-    (unless (and (stringp session-id) (not (string-empty-p session-id)))
-      (user-error "Successor %s has no confirmed provider session"
+    (unless (and (eq (magnus-instance-status successor) 'stopped)
+                 (null (magnus-instance-buffer successor))
+                 (null (magnus-instance-session-id successor)))
+      (user-error "Successor %s must be a fresh stopped identity"
                   successor-name))
-    (dolist (current magnus-instances)
-      (when (and (not (eq current successor))
-                 (eq (or (magnus-instance-provider current) 'claude) provider)
-                 (equal (magnus-instance-session-id current) session-id))
-        (user-error
-         "Successor %s did not create a fresh %s session; %s already owns it"
-         successor-name provider (magnus-instance-name current))))
-    (unless (eq (magnus-instance-status successor) 'running)
-      (user-error "Successor %s is not running" successor-name))
     (unless (magnus-instance-interactive-p successor)
       (user-error "Successor %s is not interactive" successor-name))
     (unless (and (stringp (magnus-instance-directory successor))
@@ -552,10 +658,10 @@ owned by the caller-supplied predicate at the final replacement boundary."
 (defun magnus-forget--validate-replacement-current
     (plans predecessor successor)
   "Validate exact replacement ownership for PLANS at the commit boundary.
-PREDECESSOR must remain current and SUCCESSOR must remain staged outside the
+PREDECESSOR must remain current and SUCCESSOR must remain dormant outside the
 live registry."
   (magnus-forget--validate-current plans)
-  (magnus-forget--validate-staged-successor predecessor successor)
+  (magnus-forget--validate-successor predecessor successor)
   (when (memq successor magnus-instances)
     (user-error "Successor %s is already in the live registry"
                 (magnus-instance-name successor)))
@@ -569,37 +675,23 @@ live registry."
                    (magnus-instance-name successor))
         (user-error "Successor name %s is already owned by another instance"
                     (magnus-instance-name successor)))
-      (when (equal (magnus-instance-effective-memory-parent-id current)
+      (when (equal (magnus-instance-effective-predecessor-id current)
                    (magnus-instance-id predecessor))
         (user-error "Predecessor %s already has a live successor"
                     (magnus-instance-name predecessor)))))
   successor)
 
-(defun magnus-forget--confirm-replacement-ready
-    (plans predecessor successor readiness-p)
-  "Confirm caller readiness and revalidate exact replacement ownership.
-READINESS-P receives exact PREDECESSOR and SUCCESSOR objects.  Caller code may
-reenter Magnus, so PLANS and successor staging are checked on both sides."
-  (magnus-forget--validate-replacement-current plans predecessor successor)
-  (unless (funcall readiness-p predecessor successor)
-    (user-error "Successor %s is no longer ready for replacement"
-                (magnus-instance-name successor)))
-  (magnus-forget--validate-replacement-current plans predecessor successor)
-  successor)
-
 (defun magnus-forget--replacement-registry (plans successor)
-  "Return current registry with PLANS replaced by staged SUCCESSOR."
+  "Return current registry with PLANS replaced by dormant SUCCESSOR."
   (cons successor (magnus-forget--registry-without plans)))
 
 (cl-defun magnus-forget-replace-archived-instance
-    (predecessor successor &key readiness-p migration-token)
-  "Atomically replace archived PREDECESSOR with staged SUCCESSOR.
+    (predecessor successor &key migration-token)
+  "Atomically replace archived PREDECESSOR with dormant SUCCESSOR.
 
 SUCCESSOR must not yet appear in `magnus-instances'.  It must have a fresh
-identity, a confirmed provider session, and exactly PREDECESSOR as its
-immutable memory parent.  READINESS-P is called with both objects immediately
-before the durable registry swap and must prove the exact successor
-runtime/session receipt.
+identity, exactly PREDECESSOR as its immutable predecessor, and no provider
+session or runtime.  Provider startup happens only after this durable swap.
 
 MIGRATION-TOKEN is an internal one-use capability bound to this exact
 predecessor and successor.  Ordinary callers must leave it nil.
@@ -612,9 +704,7 @@ cleanup failures signal `magnus-forget-committed'; they never resurrect the
 predecessor.  Return SUCCESSOR after a clean commit."
   (unless (magnus-instance-p predecessor)
     (signal 'wrong-type-argument (list 'magnus-instance-p predecessor)))
-  (magnus-forget--validate-staged-successor predecessor successor)
-  (unless (functionp readiness-p)
-    (user-error "Replacement requires an exact successor readiness predicate"))
+  (magnus-forget--validate-successor predecessor successor)
   (let* ((migration-active
           (and (fboundp 'magnus-migrate-active-p)
                (magnus-migrate-active-p predecessor)))
@@ -645,12 +735,10 @@ predecessor.  Return SUCCESSOR after a clean commit."
               (magnus-forget--prepare-record plan forgotten-at))
             (dolist (plan plans)
               (magnus-forget--move-home plan))
-            ;; Moving the home is filesystem-only, but prove exact ownership and
-            ;; runtime readiness at the irreversible boundary.  The predicate is
-            ;; intentionally called only once: a readiness receipt may be
-            ;; consumable, while revalidation on both sides closes reentrancy.
-            (magnus-forget--confirm-replacement-ready
-             plans predecessor successor readiness-p)
+            ;; Moving the home is filesystem-only, but prove exact ownership
+            ;; again at the irreversible registry boundary.
+            (magnus-forget--validate-replacement-current
+             plans predecessor successor)
             (setq old-registry magnus-instances
                   magnus-instances
                   (magnus-forget--replacement-registry plans successor)
@@ -680,9 +768,14 @@ predecessor.  Return SUCCESSOR after a clean commit."
              (when registry-mutated
                (setq magnus-instances old-registry))
              (if (magnus-forget--restore-homes plans)
-		 (progn
-                   (magnus-forget--remove-records plans)
-                   (signal (car err) (cdr err)))
+		 (if (magnus-forget--remove-records plans)
+                     (signal (car err) (cdr err))
+                   ;; The authoritative predecessor and its canonical home are
+                   ;; restored, but the retained record would block a retry.
+                   ;; Report that durable recovery evidence explicitly instead
+                   ;; of misclassifying this as a clean rollback.
+                   (signal 'magnus-forget-rollback-incomplete
+                           (list (error-message-string err) err)))
                ;; The predecessor still owns both durable and in-memory registry
                ;; state, but its canonical project home needs manual recovery from
                ;; the retained graveyard/staging record.  This is explicitly not a

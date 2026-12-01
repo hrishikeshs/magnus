@@ -21,7 +21,7 @@
 ;;
 ;;   :directory   Existing working directory (required)
 ;;   :prompt      Provider prompt (required)
-;;   :purpose     `review', `agent', or `migration-birth' (required)
+;;   :purpose     `review' or `agent' (required)
 ;;   :session-id  Session to resume, or nil for a fresh session
 ;;   :model       Optional provider model name
 ;;   :effort      Optional provider effort symbol or string
@@ -100,11 +100,11 @@ still delivered to :on-error, while the result reports how many were omitted."
 (defvar magnus-headless--process-counter 0
   "Counter used to make provider subprocess names distinct.")
 
-(defconst magnus-headless--purposes '(review agent migration-birth)
+(defconst magnus-headless--purposes '(review agent)
   "Purposes accepted by the generic headless runner.")
 
 (defconst magnus-headless--success-requirements
-  '(terminal structured-result session)
+  '(terminal structured-result)
   "Canonical facts a provider spec may require for success.")
 
 (defconst magnus-headless--default-success-requires
@@ -191,9 +191,6 @@ still delivered to :on-error, while the result reports how many were omitted."
       (user-error "A non-empty headless prompt is required"))
     (unless (memq purpose magnus-headless--purposes)
       (user-error "Unknown headless purpose: %s" purpose))
-    (when (and (eq purpose 'migration-birth)
-               (plist-get request :session-id))
-      (user-error "A migration birth must create a fresh provider session"))
     (when (eq purpose 'review)
       (dolist (field '(:base :head))
         (let ((oid (plist-get request field)))
@@ -300,48 +297,18 @@ file and the caller is responsible for deleting it."
                      :null-object nil
                      :false-object nil))
 
-(defun magnus-headless--notify-session (process session-id &optional confirmed)
-  "Record and notify PROCESS of SESSION-ID exactly once per distinct ID.
-When CONFIRMED is non-nil, SESSION-ID came from the provider event stream
-rather than from a caller-supplied resume ID.  A migration birth accepts one
-provider-confirmed native ID only; a candidate ID is never confirmation."
+(defun magnus-headless--notify-session (process session-id)
+  "Record and notify PROCESS of SESSION-ID exactly once per distinct ID."
   (if (not (and (stringp session-id) (not (string-empty-p session-id))))
       (magnus-headless--record-error
        process 'magnus-headless-decode-errors 'session-decode-error
        "Provider emitted an invalid session ID" :value session-id)
-    (let* ((request (process-get process 'magnus-headless-request))
-           (birth-p (eq (plist-get request :purpose) 'migration-birth))
-           (provider (process-get process 'magnus-headless-provider))
-           (previous (process-get process 'magnus-headless-session-id))
-           (candidate
-            (process-get process 'magnus-headless-candidate-session-id))
-           (notified
-            (process-get process 'magnus-headless-session-notified-p)))
-      (cond
-       ((and birth-p confirmed
-             (not (magnus-provider-migration-session-id-p
-                   provider session-id)))
-        (magnus-headless--record-error
-         process 'magnus-headless-decode-errors 'session-decode-error
-         "Migration provider emitted an invalid native session ID"
-         :provider provider :value session-id))
-       ((and birth-p confirmed previous (not (equal previous session-id)))
-        (magnus-headless--record-error
-         process 'magnus-headless-decode-errors 'session-decode-error
-         "Migration provider changed session ID during birth"
-         :first previous :second session-id))
-       ((and birth-p confirmed candidate (not (equal candidate session-id)))
-        (magnus-headless--record-error
-         process 'magnus-headless-decode-errors 'session-decode-error
-         "Migration provider confirmed a session other than its launch ID"
-         :candidate candidate :confirmed session-id))
-       (t
-        (process-put process 'magnus-headless-session-id session-id)
-        (when confirmed
-          (process-put process 'magnus-headless-session-confirmed-p t))
-        (unless (and notified (equal previous session-id))
-          (process-put process 'magnus-headless-session-notified-p t)
-          (magnus-headless--callback process :on-session session-id)))))))
+    (let ((previous (process-get process 'magnus-headless-session-id))
+          (notified (process-get process 'magnus-headless-session-notified-p)))
+      (process-put process 'magnus-headless-session-id session-id)
+      (unless (and notified (equal previous session-id))
+        (process-put process 'magnus-headless-session-notified-p t)
+        (magnus-headless--callback process :on-session session-id)))))
 
 (defun magnus-headless--notify-initial-session (process)
   "Asynchronously notify the preassigned or resumed session for PROCESS."
@@ -354,7 +321,7 @@ provider-confirmed native ID only; a candidate ID is never confirmation."
     (error "Provider decoder returned no canonical event"))
   (when (plist-member canonical :session-id)
     (magnus-headless--notify-session
-     process (plist-get canonical :session-id) t))
+     process (plist-get canonical :session-id)))
   (when (plist-member canonical :structured-result)
     (process-put process 'magnus-headless-structured-result
                  (plist-get canonical :structured-result))
@@ -488,10 +455,7 @@ subsequent records in OUTPUT from being decoded."
                       (lambda (requirement)
                         (pcase requirement
                           ('terminal terminal)
-                          ('structured-result structured-p)
-                          ('session
-                           (process-get
-                            process 'magnus-headless-session-confirmed-p))))
+                          ('structured-result structured-p)))
                       success-requires)
                      ;; Consumer callbacks are observers of provider progress.
                      ;; Their failure remains visible below, but cannot turn a
@@ -583,17 +547,9 @@ structured-result event."
 
 (defun magnus-headless--provider-spec (provider request)
   "Return PROVIDER's generic headless launch specification for REQUEST."
-  (let ((operation
-         (if (eq (plist-get request :purpose) 'migration-birth)
-             'migration-birth-spec
-           'headless-spec)))
-    (unless (magnus-provider-symbol-operation-p provider operation)
-      (user-error
-       (if (eq operation 'migration-birth-spec)
-           "Provider `%s' does not support private migration births"
-         "Provider `%s' does not support headless work")
-       provider))
-    (magnus-provider-call-symbol provider operation request)))
+  (unless (magnus-provider-symbol-operation-p provider 'headless-spec)
+    (user-error "Provider `%s' does not support headless work" provider))
+  (magnus-provider-call-symbol provider 'headless-spec request))
 
 (defun magnus-headless--validate-spec (provider spec purpose)
   "Validate PROVIDER launch SPEC for PURPOSE and return it."
@@ -614,23 +570,10 @@ structured-result event."
                           magnus-headless--success-requirements))
                   success-requires))
       (error "Provider `%s' returned invalid success requirements" provider))
-    (when (and (memq purpose '(review migration-birth))
+    (when (and (eq purpose 'review)
                (not (and (memq 'terminal success-requires)
                          (memq 'structured-result success-requires))))
-      (error "Provider `%s' weakened strict headless completion" provider))
-    (when (and (eq purpose 'migration-birth)
-               (not (memq 'session success-requires)))
-      (error "Provider `%s' did not require a confirmed birth session"
-             provider))
-    (when (and (eq purpose 'migration-birth)
-               (plist-get spec :session-id))
-      (error "Provider `%s' tried to resume an existing birth session"
-             provider))
-    (when-let ((candidate (and (eq purpose 'migration-birth)
-                              (plist-get spec :candidate-session-id))))
-      (unless (magnus-provider-migration-session-id-p provider candidate)
-        (error "Provider `%s' returned an invalid candidate session ID"
-               provider)))
+      (error "Provider `%s' weakened headless review completion" provider))
     (plist-put (copy-sequence spec) :success-requires success-requires)))
 
 ;;;###autoload

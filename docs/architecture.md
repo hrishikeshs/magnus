@@ -45,53 +45,37 @@ the live registry entry. A failed state write restores the original home and
 registry. Provider transcripts, Git evidence, and coordination history remain
 outside this transaction.
 
-Migration creates a successor rather than mutating an identity. A migrated
-instance stores one immutable parent UUID; original agents have no parent.
-Before committing the transition, Magnus writes the predecessor's own visible
-text conversation and identity into one checksummed, immutable JSON segment.
-Walking one parent at a time reconstructs a linear memory lineage. Each
-predecessor segment is stored once; a private per-successor
-Markdown materialization makes the complete lineage readable without embedding
-it into every later provider session.
+Migration creates a successor rather than mutating an identity. A successor
+stores one immutable predecessor UUID; original agents have none. The historical
+node is the predecessor's ordinary forgotten-agent record, which already
+contains its serialized identity, its own predecessor pointer, and a private
+copy of its complete project-local home. Walking those records reconstructs a
+linear ancestry without a second memory database.
 
-The destination begins outside the instance registry. A restricted headless
-turn creates a fresh provider session with tools, approvals, extensions, and
-writes restricted; its task and working directory point at the private lineage.
-The expected one-use receipt exists inside that file, not in the prompt; Magnus
-requires the structured receipt, a terminal provider event, a provider-confirmed
-native session ID, and native transcript evidence. It then resumes that exact
-session into a still-private native TUI. One permanent-forget transaction
-replaces the archived predecessor with that exact successor and saves only the
-child registry.
-Coordination and ready hooks activate after the durable swap. Failed birth kills
-the private runtime, removes its derived view and owned segment, and restores the
-predecessor; no provisional child is ever visible to ordinary Magnus subsystems.
+The handoff itself is intentionally ordinary. Magnus requires the predecessor's
+nonempty first-person `.claude/agents/NAME/memory.md`, stops the exact terminal,
+and copies that file byte-for-byte into the fresh successor's managed home. The
+successor's first ordinary provider turn names the predecessor and provider and
+contains the concrete absolute memory path. If the existing trace layer can
+resolve one exact safe local provider trace, that message offers its path as
+optional conversational texture; trace discovery errors never block migration.
 
-The interactive-promotion boundary is deliberately narrower than the birth
-proof. Magnus verifies the exact resume command, terminal ownership, and that
-the native process survives a bounded startup window. The shipped Claude Code
-and Codex harnesses do not currently expose a machine-readable TUI-attachment
-acknowledgment, so this catches immediate argument and launch failures but does
-not claim protocol-level proof that the resumed session has rendered. The
-durable birth transcript and provider-validated native session ID remain the
-authoritative evidence.
+The durable transaction contains no provider process. It archives the
+predecessor home, atomically replaces the registry row with a fresh stopped
+successor, and saves. Only after that commit does Magnus call the adapter's
+ordinary `start` operation with the handoff as its optional initial message.
+This ordering makes a crash between identity replacement and provider launch
+harmless: visiting the stopped successor retries its normal fresh start. A
+provider launch failure likewise leaves the committed successor stopped and
+never resurrects the permanently retired predecessor. A pre-commit failure
+removes the handoff home and restores the predecessor.
 
-Migration support is capability-driven rather than provider-enumerated. A
-loaded adapter declares contract version 1 and implements the complete export,
-fresh-birth evidence, session-validation, and staged-resume contract. Export
-returns provider-neutral visible events, so core Magnus does not assume JSONL
-storage. Birth session IDs are opaque to core and validated by the adapter.
-Requiring the whole contract ensures that every successor can later export its
-lineage again instead of becoming a one-way dead end. Capability checks prove
-the concrete operations before the predecessor is frozen; registering an
-ordinary headless provider alone never opts it into migration.
-
-Magnus uses Emacs's native file-lock protocol on the predecessor segment to
-serialize duplicate migration attempts and reclaim dead-process locks after a
-crash. The immutable segment then acts as a fail-closed tombstone against a stale
-retry. This is defensive serialization, not general multi-writer registry
-support: one active Emacs process must own `~/.magnus/state.el` and its agent
-lifecycles at a time.
+Migration therefore has no provider-specific contract. Claude uses the legacy
+local lifecycle; every loaded external adapter with the ordinary interactive
+operations is eligible. The optional `trace-file` operation enriches the note
+but is not required. An in-process reservation serializes duplicate commands;
+as with every mutable agent lifecycle, one active Emacs process must own
+`~/.magnus/state.el` at a time.
 
 Headless tasks have a durable kind distinct from interactive agents. A restored
 headless record never becomes an interactive terminal by accident.
@@ -158,13 +142,11 @@ See [Independent reviews](reviews.md) for the user-facing lifecycle.
 
 The agent registry and provider-session metadata live in
 `~/.magnus/state.el`. Forgotten agent homes, reviews, context, URL cache,
-expertise data, attention data, and immutable migration memory segments have
-separate paths below `~/.magnus/`.
+expertise data, and attention data have separate paths below `~/.magnus/`.
 
 The registry has a single active Emacs owner. Running lifecycle commands from
-two Emacs processes against the same state file is unsupported; cross-process
-locks on reviews and migration protect those specific transactions, not the
-whole mutable instance registry.
+two Emacs processes against the same state file is unsupported. Review
+publication has its own cross-process lock; mutable instance lifecycle does not.
 
 Instance state and review storage have the strongest boundary checks: Magnus
 validates records before replacing live state, rejects unsafe identities and
@@ -178,6 +160,9 @@ The project-visible files are intentionally readable text:
 - `.magnus-coord.md` for shared coordination;
 - `.claude/magnus-instructions.md` for the generated protocol;
 - `.claude/agents/NAME/memory.md` for first-person agent memory;
+- `.claude/agents/NAME/predecessor-memory.md` for a successor's immutable
+  handoff snapshot;
+- `.claude/agents/NAME/handoff.md` for durable fresh-session continuity text;
 - optional `.magnus-context.md` when a user exports shared context.
 
 Review artifacts live outside the repository because they follow fast-moving

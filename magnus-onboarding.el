@@ -99,6 +99,15 @@ PROVIDER has Magnus's legacy meaning of Claude Code."
            "busy")
    (magnus-instance-directory instance)))
 
+(defun magnus-onboarding-handoff-path (instance)
+  "Return INSTANCE's optional durable fresh-session handoff path."
+  (expand-file-name
+   (concat (file-name-directory
+            (magnus-onboarding-memory-relative-path
+             (magnus-instance-name instance)))
+           "handoff.md")
+   (magnus-instance-directory instance)))
+
 (cl-defun magnus-onboarding-build
     (instance-id name &key directory provider returning previous-trace
                  summon-context)

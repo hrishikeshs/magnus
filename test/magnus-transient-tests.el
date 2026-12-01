@@ -11,14 +11,8 @@
   "2222222222222222222222222222222222222222")
 
 (defun magnus-test-transient--migration-operations ()
-  "Return a complete fake external migration adapter."
-  '((migration-version . magnus-provider-migration-version-1)
-    (migration-export . ignore)
-    (migration-birth-spec . ignore)
-    (migration-birth-evidence-p . ignore)
-    (migration-session-id-p . stringp)
-    (migration-stage-resume . ignore)
-    (start . ignore)
+  "Return a complete ordinary interactive provider adapter."
+  '((start . ignore)
     (running-p . ignore)
     (send . ignore)
     (stop . ignore)
@@ -211,7 +205,7 @@ layout representation, which differs between supported Transient releases."
   (should (equal (magnus-transient--review-rereview-description)
                  "Ask author for the next committed round")))
 
-(ert-deftest magnus-transient-migration-defaults-opposite-and-forwards-options ()
+(ert-deftest magnus-transient-migration-defaults-opposite-and-forwards-provider ()
   (let* ((source
           (magnus-instance--create
            :id "source" :name "swift-wolf" :directory "/project"
@@ -222,8 +216,10 @@ layout representation, which differs between supported Transient releases."
                 :provider 'claude))
          migrated refreshed)
     (cl-letf (((symbol-function 'transient-args)
-               (lambda (_prefix) '("--model=gpt-next" "--effort=high")))
+               (lambda (_prefix) nil))
               ((symbol-function 'yes-or-no-p) (lambda (_prompt) t))
+              ((symbol-function 'magnus-transient--migration-default-provider)
+               (lambda (&optional _source) 'codex))
               ((symbol-function 'magnus-migrate)
                (lambda (&rest arguments) (setq migrated arguments)))
               ((symbol-function 'magnus-status-refresh)
@@ -231,7 +227,7 @@ layout representation, which differs between supported Transient releases."
       (magnus-transient-migrate))
     (should
      (equal migrated
-            (list source :provider 'codex :model "gpt-next" :effort "high")))
+            (list source :provider 'codex)))
     (should refreshed)
     (should-not magnus-transient--migration-context)))
 
@@ -247,7 +243,7 @@ layout representation, which differs between supported Transient releases."
           (list :instance selected :id "same-id")))
     (should-error (magnus-transient--migration-source) :type 'user-error)))
 
-(ert-deftest magnus-transient-migration-rejects-incapable-source-before-menu ()
+(ert-deftest magnus-transient-migration-validates-source-before-menu ()
   (let ((source
          (magnus-instance--create
           :id "custom" :name "custom-owl" :directory "/project"
@@ -255,12 +251,14 @@ layout representation, which differs between supported Transient releases."
         opened)
     (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
                (lambda () source))
+              ((symbol-function 'magnus-migrate--validate-source)
+               (lambda (_instance) (user-error "missing durable memory")))
               ((symbol-function 'transient-setup)
                (lambda (&rest _) (setq opened t))))
       (should-error (magnus-migrate-dispatch) :type 'user-error)
       (should-not opened))))
 
-(ert-deftest magnus-transient-migration-opens-for-capable-custom-source ()
+(ert-deftest magnus-transient-migration-opens-for-any-valid-source-provider ()
   (let ((magnus-provider--registry
          (copy-hash-table magnus-provider--registry))
         (source
@@ -268,11 +266,12 @@ layout representation, which differs between supported Transient releases."
           :id "gemini" :name "bright-owl" :directory "/project"
           :provider 'gemini-fixture :status 'running))
         opened)
-    (magnus-provider-register
-     'gemini-fixture
-     (magnus-test-transient--migration-operations))
     (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
                (lambda () source))
+              ((symbol-function 'magnus-migrate--validate-source)
+               (lambda (instance) instance))
+              ((symbol-function 'magnus-migrate-destination-providers)
+               (lambda () '(claude codex)))
               ((symbol-function 'transient-setup)
                (lambda (&rest _) (setq opened t))))
       (magnus-migrate-dispatch)
@@ -286,7 +285,11 @@ layout representation, which differs between supported Transient releases."
      (magnus-test-transient--migration-operations))
     (should (member "gemini-fixture"
                     (magnus-transient--migration-provider-choices)))
-    ;; A capable harness remains selectable for a same-provider model change.
+    ;; Migration asks only for the ordinary lifecycle; no migration-specific
+    ;; export, birth, receipt, or session operation exists.
+    (should-not
+     (assq 'migration-export
+           (gethash 'gemini-fixture magnus-provider--registry)))
     (should (eq (magnus-transient--migration-default-provider
                  (magnus-instance--create
                   :id "gemini" :name "bright-owl" :directory "/project"

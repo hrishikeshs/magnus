@@ -98,14 +98,13 @@ are recorded in the project journal rather than signaled as timer errors.
 ## Migration says another Emacs owns the agent
 
 Use only one active Emacs process to manage a given `~/.magnus/state.el`.
-Migration uses Emacs's native file lock to catch accidental duplicate
-commands, but the ordinary instance registry is not a multi-writer database.
+Magnus rejects duplicate migration commands inside one Emacs, but the ordinary
+instance registry is not a multi-writer database.
 
-If the writer crashed, Emacs recognizes and reclaims its stale native lock. If
-Magnus instead reports published migration memory for that agent, do not delete
-it casually: the predecessor may already have a successor in another saved
-state, and the immutable segment is deliberately blocking a stale process from
-resurrecting it.
+If the instance registry disagrees with another Emacs, close the stale process
+and reload the authoritative `~/.magnus/state.el`. Forgotten predecessor
+records are append-only historical evidence; do not edit them to repair a
+live-registry conflict.
 
 ## Magnus state has broader permissions than expected
 

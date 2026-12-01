@@ -637,7 +637,6 @@ them now; new agents populate once their memory file exists."
             (require 'magnus-review-controller)
             (require 'magnus-review-ui)
             (require 'magnus-forget)
-            (require 'magnus-memory)
             (require 'magnus-migrate)
             (require 'magnus-status)
             (require 'magnus-transient)

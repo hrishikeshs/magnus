@@ -156,16 +156,18 @@ deliberately point into a shared directory."
     (unless (magnus-persistence--timestamp-p
              (magnus-instance-purged-at instance))
       (error "Invalid Magnus state record %d: invalid archive timestamp" index))
-    (let ((parent (magnus-instance-effective-memory-parent-id instance)))
-      (unless (or (null parent) (magnus-instances-valid-id-p parent))
-        (error "Invalid Magnus state record %d: invalid memory parent" index))
-      (when (equal parent (magnus-instance-id instance))
-        (error "Invalid Magnus state record %d: self-parented memory" index)))
+    (let ((predecessor
+           (magnus-instance-effective-predecessor-id instance)))
+      (unless (or (null predecessor)
+                  (magnus-instances-valid-id-p predecessor))
+        (error "Invalid Magnus state record %d: invalid predecessor" index))
+      (when (equal predecessor (magnus-instance-id instance))
+        (error "Invalid Magnus state record %d: self-predecessor" index)))
     instance))
 
 (defun magnus-persistence--validate-live-ancestry (instances)
   "Enforce one-successor ancestry invariants across live INSTANCES.
-A committed predecessor is an immutable memory node, never another loaded
+A committed predecessor is retired durable history, never another loaded
 instance, and one parent ID can name at most one loaded successor."
   (let ((by-id (make-hash-table :test #'equal))
         (claimed-parents (make-hash-table :test #'equal)))
@@ -173,14 +175,14 @@ instance, and one parent ID can name at most one loaded successor."
       (puthash (magnus-instance-id instance) instance by-id))
     (dolist (instance instances)
       (when-let ((parent-id
-                  (magnus-instance-effective-memory-parent-id instance)))
+                  (magnus-instance-effective-predecessor-id instance)))
         (when (gethash parent-id by-id)
           (error
-           "Invalid Magnus state: memory parent %s is still a loaded agent"
+           "Invalid Magnus state: predecessor %s is still a loaded agent"
            parent-id))
         (when-let ((first-child (gethash parent-id claimed-parents)))
           (error
-           "Invalid Magnus state: memory parent %s has successors %s and %s"
+           "Invalid Magnus state: predecessor %s has successors %s and %s"
            parent-id first-child (magnus-instance-id instance)))
         (puthash parent-id (magnus-instance-id instance) claimed-parents)))
     instances))

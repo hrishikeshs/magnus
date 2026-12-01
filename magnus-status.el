@@ -34,8 +34,6 @@
   "Create a Codex agent in the selected status row's project." t)
 (autoload 'magnus-migrate-dispatch "magnus-transient"
   "Migrate the selected agent into a fresh identity." t)
-(declare-function magnus-memory-parent-record "magnus-memory" (instance))
-(declare-function magnus-memory-parent-summary "magnus-memory" (instance))
 (declare-function magnus-review-ui-open "magnus-review-ui")
 (declare-function magnus-review-controller-candidate-round
                   "magnus-review-controller" (review))
@@ -831,33 +829,28 @@ ephemeral round and COMPLETED is the latest successful round."
      start (point)
      `(face magnus-status-reviewing help-echo ,help))))
 
-(defun magnus-status--memory-parent-id (instance)
-  "Return INSTANCE's durable memory parent ID, including hot reloads."
+(defun magnus-status--predecessor-id (instance)
+  "Return INSTANCE's durable predecessor ID, including hot reloads."
   (condition-case nil
       (cond
-       ((fboundp 'magnus-instance-effective-memory-parent-id)
-        (magnus-instance-effective-memory-parent-id instance))
-       ((fboundp 'magnus-instance-memory-parent-id)
-        (magnus-instance-memory-parent-id instance)))
+       ((fboundp 'magnus-instance-effective-predecessor-id)
+        (magnus-instance-effective-predecessor-id instance))
+       ((fboundp 'magnus-instance-predecessor-id)
+        (magnus-instance-predecessor-id instance)))
     (args-out-of-range nil)))
 
-(defun magnus-status--memory-parent-label (instance)
+(defun magnus-status--predecessor-label (instance)
   "Return a compact ancestry label for INSTANCE, or nil for a root agent.
 Historical storage errors remain visible but never prevent status rendering."
-  (when-let ((parent-id (magnus-status--memory-parent-id instance)))
+  (when-let ((predecessor-id (magnus-status--predecessor-id instance)))
     (condition-case nil
-        (if-let ((record
-                  (cond
-                   ((fboundp 'magnus-memory-parent-summary)
-                    (magnus-memory-parent-summary instance))
-                   ((fboundp 'magnus-memory-parent-record)
-                    (magnus-memory-parent-record instance)))))
+        (if-let ((record (magnus-forget-predecessor-summary instance)))
             (format "← %s [%s]"
-                    (or (plist-get record :name) parent-id)
+                    (or (plist-get record :name) predecessor-id)
                     (or (plist-get record :provider) 'unknown))
-          (format "← %.8s [unavailable]" parent-id))
+          (format "← %.8s [unavailable]" predecessor-id))
       (error
-       (format "← %.8s [unavailable]" parent-id)))))
+       (format "← %.8s [unavailable]" predecessor-id)))))
 
 (defun magnus-status--insert-instance (instance)
   "Insert a line for INSTANCE."
@@ -891,7 +884,7 @@ Historical storage errors remain visible but never prevent status rendering."
                           'face 'font-lock-type-face)))
     (insert " ")
     (insert (propertize (format "[%s]" status-str) 'face status-face))
-    (when-let ((lineage (magnus-status--memory-parent-label instance)))
+    (when-let ((lineage (magnus-status--predecessor-label instance)))
       (insert " ")
       (insert (propertize lineage 'face 'magnus-status-instance-dir)))
     (when active-reviews
@@ -948,7 +941,7 @@ Historical storage errors remain visible but never prevent status rendering."
                 "unknown")))
     (insert "  ")
     (insert (propertize name 'face 'magnus-status-purged))
-    (when-let ((lineage (magnus-status--memory-parent-label instance)))
+    (when-let ((lineage (magnus-status--predecessor-label instance)))
       (insert " ")
       (insert (propertize lineage 'face 'magnus-status-purged)))
     (when session-id

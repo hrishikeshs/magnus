@@ -129,50 +129,50 @@
     (plist-put invalid :kind 'background)
     (should-error (magnus-persistence--deserialize-state (list invalid)))))
 
-(ert-deftest magnus-persistence-round-trips-immutable-memory-parent ()
+(ert-deftest magnus-persistence-round-trips-immutable-predecessor ()
   (let* ((magnus-instances nil)
          (child
-          (magnus-instances-create-child
+          (magnus-instances-create-successor
            "/tmp/child" "keen-owl" 'codex "parent-agent"))
          (serialized (magnus-instances-serialize child))
          (restored (magnus-persistence--deserialize-record serialized 1)))
-    (should (equal (plist-get serialized :memory-parent-id) "parent-agent"))
-    (should (equal (magnus-instance-effective-memory-parent-id restored)
+    (should (equal (plist-get serialized :predecessor-id) "parent-agent"))
+    (should (equal (magnus-instance-effective-predecessor-id restored)
                    "parent-agent"))
     ;; The ordinary mutable-update surface cannot reparent an identity.
-    (magnus-instances-update child :memory-parent-id "other-agent")
-    (should (equal (magnus-instance-effective-memory-parent-id child)
+    (magnus-instances-update child :predecessor-id "other-agent")
+    (should (equal (magnus-instance-effective-predecessor-id child)
                    "parent-agent"))))
 
-(ert-deftest magnus-persistence-legacy-record-is-a-memory-lineage-root ()
+(ert-deftest magnus-persistence-legacy-record-is-a-lineage-root ()
   (let* ((record
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "legacy-root")))
          restored)
-    (cl-remf record :memory-parent-id)
+    (cl-remf record :predecessor-id)
     (setq restored (magnus-persistence--deserialize-record record 1))
-    (should-not (magnus-instance-effective-memory-parent-id restored))))
+    (should-not (magnus-instance-effective-predecessor-id restored))))
 
-(ert-deftest magnus-persistence-rejects-invalid-or-self-memory-parent ()
+(ert-deftest magnus-persistence-rejects-invalid-or-self-predecessor ()
   (let* ((record
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "child")))
          (invalid (copy-sequence record))
          (self (copy-sequence record)))
-    (setq invalid (plist-put invalid :memory-parent-id "../escape"))
-    (setq self (plist-put self :memory-parent-id "child"))
+    (setq invalid (plist-put invalid :predecessor-id "../escape"))
+    (setq self (plist-put self :predecessor-id "child"))
     (should-error (magnus-persistence--deserialize-record invalid 1))
     (should-error (magnus-persistence--deserialize-record self 1))))
 
-(ert-deftest magnus-persistence-rejects-live-memory-ancestry-cycle ()
+(ert-deftest magnus-persistence-rejects-live-ancestry-cycle ()
   (let* ((first
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "first")))
          (second
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "second"))))
-    (setq first (plist-put first :memory-parent-id "second"))
-    (setq second (plist-put second :memory-parent-id "first"))
+    (setq first (plist-put first :predecessor-id "second"))
+    (setq second (plist-put second :predecessor-id "first"))
     (should-error (magnus-persistence--deserialize-state (list first second)))))
 
 (ert-deftest magnus-persistence-rejects-loaded-predecessor-with-successor ()
@@ -182,7 +182,7 @@
          (child
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "child"))))
-    (setq child (plist-put child :memory-parent-id "parent"))
+    (setq child (plist-put child :predecessor-id "parent"))
     (should-error
      (magnus-persistence--deserialize-state (list parent child)))))
 
@@ -193,19 +193,19 @@
          (second
           (magnus-instances-serialize
            (magnus-persistence-tests--instance "second-child"))))
-    (setq first (plist-put first :memory-parent-id "retired-parent"))
-    (setq second (plist-put second :memory-parent-id "retired-parent"))
+    (setq first (plist-put first :predecessor-id "retired-parent"))
+    (setq second (plist-put second :predecessor-id "retired-parent"))
     (should-error
      (magnus-persistence--deserialize-state (list first second)))))
 
-(ert-deftest magnus-instance-memory-parent-accessor-tolerates-old-live-vector ()
+(ert-deftest magnus-instance-predecessor-accessor-tolerates-old-live-vector ()
   (let* ((instance (magnus-persistence-tests--instance "old-vector"))
          (legacy
           (apply #'record 'magnus-instance
                  (cl-loop for index from 1 below (1- (length instance))
                           collect (aref instance index)))))
     (should (magnus-instance-p legacy))
-    (should-not (magnus-instance-effective-memory-parent-id legacy))))
+    (should-not (magnus-instance-effective-predecessor-id legacy))))
 
 (ert-deftest magnus-persistence-repairs-obsolete-creation-metadata ()
   "Nonessential creation timestamps cannot discard otherwise valid agents."

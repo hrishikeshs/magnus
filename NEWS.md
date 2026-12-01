@@ -7,12 +7,11 @@ provider-neutral, resource-bounded agent workspace.
 
 ### Highlights
 
-- Migrate a portable text conversation into a newly named agent backed by any
-  loaded provider adapter implementing the versioned migration contract.
-  Claude Code and Codex support ship with Magnus; custom Gemini and internal
-  harness adapters are discovered dynamically. Each migrated identity has
-  exactly one immutable memory parent; repeated migrations form a linear
-  ancestry whose canonical conversation segments are stored once.
+- Continue one agent's work with a newly named agent backed by any loaded
+  ordinary interactive provider. Magnus uses the predecessor's own first-person
+  memory as the handoff, optionally points at an exact local trace for texture,
+  and records one immutable predecessor UUID. No transcript translation or
+  migration-specific adapter contract is required.
 - Run Claude Code and Codex side by side in their native `vterm` TUIs, with
   shared durable identity, onboarding, memory, and lifecycle behavior.
 - Request headless reviews from either provider over exact committed Git
@@ -57,9 +56,10 @@ provider-neutral, resource-bounded agent workspace.
 - Archive resurrection and process restart now resume the existing Claude or
   Codex conversation without injecting another onboarding turn.
 - Agent names are immutable after creation; use a new agent for a new identity.
-- `M` migrates the selected agent's portable conversation memory into a fresh
-  identity. The predecessor is permanently retired after successful startup
-  and cannot be resurrected; failed births leave it authoritative.
+- `M` continues the selected agent's work in a fresh identity. The predecessor
+  is permanently retired by one durable registry swap before provider startup.
+  Pre-commit failures restore it; launch failures leave the successor stopped
+  and retryable.
 - Archived agent and review rows are summarized by default and can be revealed
   with `U` in the status buffer.
 - Reviews, Coordination, and Archived agents headings support buffer-local
