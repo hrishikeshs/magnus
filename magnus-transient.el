@@ -17,7 +17,9 @@
 (require 'transient)
 (require 'subr-x)
 (require 'magnus-instances)
+(require 'magnus-migrate)
 (require 'magnus-process)
+(require 'magnus-provider)
 (require 'magnus-review)
 (require 'magnus-review-controller)
 (require 'magnus-status)
@@ -38,15 +40,10 @@
 (declare-function magnus-status--selection-error "magnus-status"
                   (target action))
 (declare-function magnus-review-ui-open "magnus-review-ui")
-(declare-function magnus-migrate "magnus-migrate"
-                  (source &rest options))
-
 ;; Source checkouts do not have package-generated autoloads.  Keep Doctor lazy
 ;; while ensuring Transient can validate the suffix before its first use.
 (autoload 'magnus-doctor "magnus-doctor"
   "Open a read-only report of Magnus installation and runtime health." t)
-(autoload 'magnus-migrate "magnus-migrate"
-  "Replace an agent with a fresh identity carrying its memories." t)
 
 (defvar magnus--creation-task)
 
@@ -68,13 +65,15 @@ Reject a stale transient instead of migrating a replacement identity."
 
 (defun magnus-transient--migration-default-provider (&optional instance)
   "Return the default destination provider for INSTANCE."
-  (pcase (magnus-instance-provider
-          (or instance (magnus-transient--migration-source)))
-    ('claude 'codex)
-    ('codex 'claude)
-    (provider
-     (user-error "Migration does not yet support source provider `%s'"
-                 provider))))
+  (magnus-provider-migration-default-destination
+   (or (magnus-instance-provider
+        (or instance (magnus-transient--migration-source)))
+       'claude)))
+
+(defun magnus-transient--migration-provider-choices ()
+  "Return registered migration destination provider names."
+  (mapcar #'symbol-name
+          (magnus-provider-migration-providers 'destination)))
 
 (defun magnus-transient--migration-heading ()
   "Describe the immutable source selected for migration."
@@ -100,9 +99,10 @@ Reject a stale transient instead of migrating a replacement identity."
          (or (magnus-status--get-instance-at-point)
              (magnus-status--selection-error
               "an agent row" "migrate it into a new identity"))))
-    (unless (memq (or (magnus-instance-provider instance) 'claude)
-                  '(claude codex))
-      (user-error "Migration currently supports Claude Code and Codex sources"))
+    (magnus-provider-require-migration-role
+     (or (magnus-instance-provider instance) 'claude) 'source)
+    (unless (magnus-provider-migration-providers 'destination)
+      (user-error "No registered provider supports migration destinations"))
     (setq magnus-transient--migration-context
           (list :instance instance
                 :id (magnus-instance-id instance)
@@ -262,10 +262,10 @@ review actions."
    (1 "RET" magnus-transient-migrate
     :description magnus-transient--migration-action-description)]
   [1 :description magnus-transient--migration-options-heading
-   (1 "p" "Provider" "--provider=" :choices ("claude" "codex"))
+   (1 "p" "Provider" "--provider="
+    :choices #'magnus-transient--migration-provider-choices)
    (1 "m" "Model" "--model=")
-   (1 "e" "Effort" "--effort="
-    :choices ("low" "medium" "high" "xhigh" "max"))])
+   (1 "e" "Effort" "--effort=")])
 
 (defun magnus-transient-migrate ()
   "Run the migration described by `magnus-migrate-menu'."
@@ -278,7 +278,7 @@ review actions."
          (provider (if provider-name
                        (intern provider-name)
                      (magnus-transient--migration-default-provider source)))
-         (effort (and effort-name (intern effort-name)))
+         (effort effort-name)
          (name (magnus-instance-name source)))
     (if (yes-or-no-p
          (format

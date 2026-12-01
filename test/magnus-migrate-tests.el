@@ -246,7 +246,8 @@
                      (list :success-p t :provider 'codex :session-id session
                            :structured-result `((receipt . ,receipt))))
                     process))
-                 ((symbol-function 'magnus-provider-birth-evidence-p)
+                 ((symbol-function
+                   'magnus-provider-migration-birth-evidence-p)
                   (lambda (instance actual-prompt actual-receipt)
                     (should
                      (equal (magnus-instance-session-id instance) session))
@@ -312,8 +313,6 @@
                      (list :success-p t :provider 'codex :session-id session
                            :structured-result `((receipt . ,receipt))))
                     process))
-                 ((symbol-function 'magnus-provider-birth-history-files)
-                  (lambda (_instance) (list history)))
                  ((symbol-function 'magnus-provider-history-entry)
                   #'magnus-test-migrate--decode-event)
                  ((symbol-function 'magnus-headless-cancel)

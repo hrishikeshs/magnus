@@ -1355,8 +1355,11 @@ coordination, presence, or persistence until explicitly activated.  MODEL and
 EFFORT apply only to this promotion launch."
   (unless (magnus-instance-p instance)
     (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
-  (unless (and (stringp session-id) (not (string-empty-p session-id)))
-    (user-error "A provider-confirmed session ID is required for promotion"))
+  (let ((provider (or (magnus-instance-provider instance) 'claude)))
+    (unless (magnus-provider-migration-session-id-p provider session-id)
+      (user-error
+       "Provider `%s' rejected the confirmed migration session ID"
+       provider)))
   (when (magnus-instances-get (magnus-instance-id instance))
     (user-error "Successor %s is already registered"
                 (magnus-instance-name instance)))
@@ -1373,12 +1376,11 @@ EFFORT apply only to this promotion launch."
     (setf (magnus-instance-session-id instance) session-id)
     (unwind-protect
         (progn
-          (let ((buffer
-                 (if external
-                     (magnus-provider-call
-                      instance 'stage-resume session-id model effort)
-                   (magnus-process--spawn-with-session
-                    instance session-id :model model :effort effort :staged t))))
+          (let* ((provider (or (magnus-instance-provider instance) 'claude))
+                 (buffer
+                  (magnus-provider-call-symbol
+                   provider 'migration-stage-resume
+                   instance session-id model effort)))
             (setq runtime
                   (or (car magnus-process--transaction-runtime-buffer)
                       (and (bufferp buffer)

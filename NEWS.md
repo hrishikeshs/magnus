@@ -7,9 +7,11 @@ provider-neutral, resource-bounded agent workspace.
 
 ### Highlights
 
-- Migrate a Claude Code or Codex text conversation into a newly named agent
-  backed by the other provider or a different model. Each migrated identity
-  has exactly one immutable memory parent; repeated migrations form a linear
+- Migrate a portable text conversation into a newly named agent backed by any
+  loaded provider adapter implementing the versioned migration contract.
+  Claude Code and Codex support ship with Magnus; custom Gemini and internal
+  harness adapters are discovered dynamically. Each migrated identity has
+  exactly one immutable memory parent; repeated migrations form a linear
   ancestry whose canonical conversation segments are stored once.
 - Run Claude Code and Codex side by side in their native `vterm` TUIs, with
   shared durable identity, onboarding, memory, and lifecycle behavior.

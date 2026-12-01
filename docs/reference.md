@@ -65,11 +65,12 @@ creation; create a new agent when you want a new identity.
 
 Migration is deliberately different from archive and resurrection. `M` opens a
 Transient that selects the destination provider plus an optional model and
-effort. Version 0.2 supports Claude Code and Codex as migration endpoints; other
-provider adapters continue to work normally but cannot be selected for this
-lifecycle yet. A successful migration creates a new name, UUID, and provider
-session, then permanently retires the predecessor. The successor has exactly
-one immutable `memory-parent`; there is no merge, fork, reparent, or second live
+effort. Version 0.2 ships Claude Code and Codex migration adapters and discovers
+any loaded third-party adapter implementing the versioned migration contract.
+An adapter may advertise source support, destination support, or both. A
+successful migration creates a new name, UUID, and provider-native session,
+then permanently retires the predecessor. The successor has exactly one
+immutable `memory-parent`; there is no merge, fork, reparent, or second live
 copy. A failed export or destination startup leaves the predecessor in charge.
 
 Status rows show ancestry as `← predecessor [provider]`. The complete lineage

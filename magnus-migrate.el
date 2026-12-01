@@ -28,6 +28,8 @@
 (require 'magnus-onboarding)
 (require 'magnus-process)
 (require 'magnus-provider)
+(require 'magnus-provider-claude)
+(require 'magnus-provider-codex)
 (require 'magnus-review)
 
 (declare-function magnus--generate-random-name "magnus" (existing-names))
@@ -35,9 +37,6 @@
 (declare-function magnus-status-refresh "magnus-status")
 (declare-function magnus-review--call-with-file-lock
                   "magnus-review" (target description function))
-
-(defconst magnus-migrate--supported-providers '(claude codex)
-  "Providers with a complete birth and exact-session promotion path.")
 
 (defconst magnus-migrate--receipt-schema
   '((type . "object")
@@ -99,10 +98,9 @@
             (user-error "No Magnus agent selected")))))
 
 (defun magnus-migrate--default-provider (source)
-  "Return the natural opposite provider for SOURCE."
-  (if (eq (or (magnus-instance-provider source) 'claude) 'codex)
-      'claude
-    'codex))
+  "Return a deterministic migration destination for SOURCE."
+  (magnus-provider-migration-default-destination
+   (or (magnus-instance-provider source) 'claude)))
 
 (defun magnus-migrate--option-string (value description)
   "Normalize optional VALUE named by DESCRIPTION."
@@ -114,13 +112,6 @@
       (user-error "%s cannot be empty" description))
     text))
 
-(defun magnus-migrate--require-provider (provider role)
-  "Return PROVIDER when it is supported as ROLE."
-  (unless (memq provider magnus-migrate--supported-providers)
-    (user-error
-     "Magnus migration does not support %s provider `%s'" role provider))
-  provider)
-
 (defun magnus-migrate--validate-source (source)
   "Return exact registered SOURCE after migration preflight."
   (unless (magnus-instance-p source)
@@ -131,8 +122,8 @@
   (unless (magnus-instance-interactive-p source)
     (user-error "Headless task %s cannot become a memory parent"
                 (magnus-instance-name source)))
-  (magnus-migrate--require-provider
-   (or (magnus-instance-provider source) 'claude) "source")
+  (magnus-provider-require-migration-role
+   (or (magnus-instance-provider source) 'claude) 'source)
   (unless (memq (magnus-instance-status source) '(running stopped purged))
     (user-error "Agent %s must be running, stopped, or archived"
                 (magnus-instance-name source)))
@@ -147,64 +138,6 @@
   source)
 
 ;;; Portable provider history
-
-(defun magnus-migrate--history-files (instance &optional birth-session)
-  "Return INSTANCE's exact safe provider-history files.
-When BIRTH-SESSION is non-nil, use the provider's narrow fresh-session lookup
-instead of enumerating every continuation in the provider history root."
-  (let ((files (if birth-session
-                   (magnus-provider-birth-history-files instance)
-                 (magnus-provider-history-files instance))))
-    (unless (and (proper-list-p files) files)
-      (user-error "Provider `%s' exposed no history for %s"
-                  (magnus-instance-provider instance)
-                  (magnus-instance-name instance)))
-    (dolist (file files)
-      (unless (and (stringp file) (file-name-absolute-p file)
-                   (not (file-remote-p file)) (file-regular-p file)
-                   (not (file-symlink-p file)))
-        (user-error "Unsafe or missing provider history file: %S" file)))
-    files))
-
-(defun magnus-migrate--decode-history-file (instance file seen)
-  "Decode INSTANCE history FILE, deduplicating continuations through SEEN."
-  (let (events)
-    (with-temp-buffer
-      (insert-file-contents file)
-      (goto-char (point-min))
-      (let ((line-number 0))
-        (while (not (eobp))
-          (cl-incf line-number)
-          (let ((line (buffer-substring-no-properties
-                       (line-beginning-position) (line-end-position))))
-            (unless (string-empty-p line)
-              (let* ((digest (secure-hash 'sha256 line))
-                     (first-file (gethash digest seen)))
-                ;; Resumed rollouts can replay exact prior records.  Preserve
-                ;; deliberate repeats within one file, not copied continuations.
-                (unless (and first-file (not (equal first-file file)))
-                  (unless first-file (puthash digest file seen))
-                  (condition-case err
-                      (let* ((raw (json-parse-string
-                                   line :object-type 'alist :array-type 'list
-                                   :null-object nil :false-object nil))
-                             (event
-                              (magnus-provider-history-entry instance raw)))
-                        (when event
-                          (unless (and (proper-list-p event)
-                                       (memq (plist-get event :role)
-                                             '(user assistant))
-                                       (stringp (plist-get event :text))
-                                       (not (string-empty-p
-                                             (plist-get event :text))))
-                            (error "Provider returned an invalid history event"))
-                          (push event events)))
-                    (error
-                     (user-error "Malformed provider history %s:%d: %s"
-                                 file line-number
-                                 (error-message-string err))))))))
-          (forward-line 1))))
-    (nreverse events)))
 
 (defun magnus-migrate--bootstrap-p (source text)
   "Return non-nil when TEXT is SOURCE's Magnus-generated first turn."
@@ -261,38 +194,36 @@ instead of enumerating every continuation in the provider history root."
 
 (defun magnus-migrate--portable-events (source)
   "Return SOURCE's portable visible conversation."
-  (let ((seen (make-hash-table :test #'equal))
-        first-user-seen skip-birth-receipt events)
-    (dolist (file (magnus-migrate--history-files source))
-      (dolist (event (magnus-migrate--decode-history-file source file seen))
-        (if (and (eq (plist-get event :role) 'user) (not first-user-seen))
-            (progn
-              (setq first-user-seen t)
-              (if (magnus-migrate--bootstrap-p source (plist-get event :text))
-                  (progn
-                    (setq skip-birth-receipt
-                          (and (magnus-instance-effective-memory-parent-id source)
-                               (magnus-migrate--private-birth-bootstrap-p
-                                (plist-get event :text))
-                               t))
-                    (when-let ((task
-                                (magnus-migrate--bootstrap-task
-                                 (plist-get event :text))))
-                      (push (plist-put event :text task) events)))
-                (push event events)))
-          (cond
-           ((and skip-birth-receipt
-                 (eq (plist-get event :role) 'assistant))
-            ;; A private birth may emit visible commentary before its final
-            ;; structured receipt.  None of that synthetic turn belongs to
-            ;; the successor's portable conversation.
-            (when (magnus-migrate--birth-receipt-p (plist-get event :text))
-              (setq skip-birth-receipt nil)))
-           (t
-            ;; A new user turn closes a malformed/incomplete birth transcript;
-            ;; retain that real user input rather than dropping later dialogue.
-            (setq skip-birth-receipt nil)
-            (push event events))))))
+  (let (first-user-seen skip-birth-receipt events)
+    (dolist (event (magnus-provider-migration-export source))
+      (if (and (eq (plist-get event :role) 'user) (not first-user-seen))
+          (progn
+            (setq first-user-seen t)
+            (if (magnus-migrate--bootstrap-p source (plist-get event :text))
+                (progn
+                  (setq skip-birth-receipt
+                        (and (magnus-instance-effective-memory-parent-id source)
+                             (magnus-migrate--private-birth-bootstrap-p
+                              (plist-get event :text))
+                             t))
+                  (when-let ((task
+                              (magnus-migrate--bootstrap-task
+                               (plist-get event :text))))
+                    (push (plist-put event :text task) events)))
+              (push event events)))
+        (cond
+         ((and skip-birth-receipt
+               (eq (plist-get event :role) 'assistant))
+          ;; A private birth may emit visible commentary before its final
+          ;; structured receipt.  None of that synthetic turn belongs to
+          ;; the successor's portable conversation.
+          (when (magnus-migrate--birth-receipt-p (plist-get event :text))
+            (setq skip-birth-receipt nil)))
+         (t
+          ;; A new user turn closes a malformed/incomplete birth transcript;
+          ;; retain that real user input rather than dropping later dialogue.
+          (setq skip-birth-receipt nil)
+          (push event events)))))
     (setq events (nreverse events))
     (unless events
       (if-let ((parent-id
@@ -448,7 +379,7 @@ The headless terminal result proves that the provider returned RECEIPT.  This
 separate native-history proof binds that result to the exact fresh session
 which Magnus is about to resume interactively."
   (condition-case err
-      (magnus-provider-birth-evidence-p child prompt receipt)
+      (magnus-provider-migration-birth-evidence-p child prompt receipt)
     ;; A provider can publish its transcript one filesystem tick after the
     ;; terminal result.  Missing-history user errors are expected while polling.
     (user-error nil)
@@ -694,16 +625,15 @@ which Magnus is about to resume interactively."
 ;;;###autoload
 (cl-defun magnus-migrate (source &key provider model effort)
   "Replace SOURCE with a new agent inheriting its portable memories.
-PROVIDER defaults to the opposite built-in provider.  MODEL and EFFORT apply
-to the private birth and its exact interactive promotion only."
+PROVIDER defaults to the first registered capable destination different from
+SOURCE's provider, or the same provider when it is the only choice.  MODEL and
+EFFORT apply to the private birth and its exact interactive promotion only."
   (interactive (list (magnus-migrate--read-source)))
   (setq source (magnus-migrate--validate-source source)
         provider (or provider (magnus-migrate--default-provider source))
         model (magnus-migrate--option-string model "provider model")
         effort (magnus-migrate--option-string effort "reasoning effort"))
-  (unless (symbolp provider)
-    (user-error "Migration provider must be a symbol: %S" provider))
-  (magnus-migrate--require-provider provider "destination")
+  (magnus-provider-require-migration-role provider 'destination)
   (when (and (called-interactively-p 'interactive)
              (not (yes-or-no-p
                    (format
@@ -718,8 +648,6 @@ to the private birth and its exact interactive promotion only."
     (when (gethash source-id magnus-migrate--active)
       (user-error "Agent %s is already migrating"
                   (magnus-instance-name source)))
-    ;; Confirm exact history before stopping anything.
-    (magnus-migrate--history-files source)
     (puthash source-id reservation magnus-migrate--active)
     (unwind-protect
         (let ((child

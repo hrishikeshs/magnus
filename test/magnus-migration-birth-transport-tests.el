@@ -30,9 +30,32 @@
    :success-requires '(terminal structured-result session)
    :candidate-session-id (plist-get request :fixture-candidate)))
 
+(defun magnus-test-birth-transport--session-id-p (value)
+  "Return non-nil for opaque session IDs owned by the fake provider."
+  (and (stringp value) (string-prefix-p "opaque-thread:" value)))
+
+(defvar magnus-test-birth-transport--stage-arguments nil)
+
+(defun magnus-test-birth-transport--stage-resume
+    (instance session-id model effort)
+  "Create an exact private fake runtime and record its launch arguments."
+  (let* ((buffer (generate-new-buffer " *magnus-test-gemini-stage*"))
+         (process (make-pipe-process
+                   :name "magnus-test-gemini-stage"
+                   :buffer buffer :noquery t)))
+    (setq magnus-test-birth-transport--stage-arguments
+          (list session-id model effort))
+    (setf (magnus-instance-buffer instance) buffer
+          (magnus-instance-status instance) 'running)
+    (process-put process 'magnus-process-stage-state 'staged)
+    (process-put process 'magnus-process-stage-launch-ready t)
+    (magnus-process--record-transaction-runtime buffer process)
+    buffer))
+
 (magnus-provider-register
  'magnus-test-birth-transport
- '((headless-spec . magnus-test-birth-transport--spec)))
+ '((migration-birth-spec . magnus-test-birth-transport--spec)
+   (migration-session-id-p . magnus-test-birth-transport--session-id-p)))
 
 (defun magnus-test-birth-transport--emit (&rest lines)
   "Return shell source which emits JSON LINES."
@@ -53,7 +76,7 @@
 
 (defun magnus-test-birth-transport--request (command &optional candidate)
   "Return a migration-birth request running shell COMMAND.
-CANDIDATE, when non-nil, models a provider-chosen launch UUID."
+CANDIDATE, when non-nil, models a provider-chosen native session ID."
   (list :purpose 'migration-birth
         :directory default-directory
         :prompt "Read the private lineage and return its receipt"
@@ -75,13 +98,21 @@ CANDIDATE, when non-nil, models a provider-chosen launch UUID."
     (list :command '("true")
           :decoder #'ignore
           :success-requires '(terminal structured-result))
+    'migration-birth))
+  (should-error
+   (magnus-headless--validate-spec
+    'magnus-test-birth-transport
+    (list :command '("true")
+          :decoder #'ignore
+          :success-requires '(terminal structured-result session)
+          :session-id "opaque-thread:existing")
     'migration-birth)))
 
 (ert-deftest magnus-headless-migration-birth-requires-confirmed-session ()
-  (let* ((uuid "127ade9d-3af6-43d8-a814-0e2035e85fb1")
+  (let* ((session-id "opaque-thread:gemini-42")
          (command
           (magnus-test-birth-transport--emit
-           (json-encode `((type . "session") (session_id . ,uuid)))
+           (json-encode `((type . "session") (session_id . ,session-id)))
            (json-encode
             '((type . "result") (value . ((receipt . "proof")))))))
          completion process)
@@ -90,18 +121,18 @@ CANDIDATE, when non-nil, models a provider-chosen launch UUID."
           (setq process
                 (magnus-headless-start
                  'magnus-test-birth-transport
-                 (magnus-test-birth-transport--request command uuid)
+                 (magnus-test-birth-transport--request command session-id)
                  (list :on-complete
                        (lambda (_process result) (setq completion result)))))
           (magnus-test-birth-transport--wait (lambda () completion))
           (should (plist-get completion :success-p))
-          (should (equal (plist-get completion :session-id) uuid)))
+          (should (equal (plist-get completion :session-id) session-id)))
       (when (and process (process-live-p process))
         (magnus-headless-cancel process t)))))
 
 (ert-deftest magnus-headless-migration-birth-rejects-session-substitution ()
-  (let* ((candidate "127ade9d-3af6-43d8-a814-0e2035e85fb1")
-         (other "dc0bcd2f-e596-49a6-8839-80cdd34264b5")
+  (let* ((candidate "opaque-thread:candidate")
+         (other "opaque-thread:substitute")
          (command
           (magnus-test-birth-transport--emit
            (json-encode `((type . "session") (session_id . ,other)))
@@ -122,6 +153,57 @@ CANDIDATE, when non-nil, models a provider-chosen launch UUID."
       (when (and process (process-live-p process))
         (magnus-headless-cancel process t)))))
 
+(ert-deftest magnus-headless-migration-birth-uses-provider-session-validator ()
+  (let* ((invalid "another-provider-session")
+         (command
+          (magnus-test-birth-transport--emit
+           (json-encode `((type . "session") (session_id . ,invalid)))
+           (json-encode
+            '((type . "result") (value . ((receipt . "proof")))))))
+         completion process)
+    (unwind-protect
+        (progn
+          (setq process
+                (magnus-headless-start
+                 'magnus-test-birth-transport
+                 (magnus-test-birth-transport--request command)
+                 (list :on-complete
+                       (lambda (_process result) (setq completion result)))))
+          (magnus-test-birth-transport--wait (lambda () completion))
+          (should-not (plist-get completion :success-p))
+          (should (plist-get completion :decode-errors)))
+      (when (and process (process-live-p process))
+        (magnus-headless-cancel process t)))))
+
+(ert-deftest magnus-process-promotion-supports-opaque-provider-sessions ()
+  (let ((magnus-provider--registry
+         (copy-hash-table magnus-provider--registry))
+        (magnus-instances nil)
+        (magnus-test-birth-transport--stage-arguments nil)
+        (instance
+         (magnus-instance--create
+          :id "gemini-child" :name "bright-owl" :directory default-directory
+          :provider 'gemini-fixture :kind 'interactive :status 'stopped))
+        runtime)
+    (magnus-provider-register
+     'gemini-fixture
+     '((migration-session-id-p
+        . magnus-test-birth-transport--session-id-p)
+       (migration-stage-resume
+        . magnus-test-birth-transport--stage-resume)
+       (stop . ignore)))
+    (unwind-protect
+        (progn
+          (setq runtime
+                (magnus-process-stage-resume
+                 instance "opaque-thread:gemini-42" "gemini-pro" "deep"))
+          (should (magnus-process-staged-resume-p instance runtime))
+          (should
+           (equal magnus-test-birth-transport--stage-arguments
+                  '("opaque-thread:gemini-42" "gemini-pro" "deep"))))
+      (when runtime
+        (magnus-process-discard-staged-resume instance runtime)))))
+
 (ert-deftest magnus-claude-migration-birth-is-restricted-and-persistent ()
   (let* ((evidence (make-temp-file "magnus-birth-view-" t))
          (request
@@ -136,7 +218,7 @@ CANDIDATE, when non-nil, models a provider-chosen launch UUID."
          spec command)
     (unwind-protect
         (progn
-          (setq spec (magnus-claude-headless-spec request)
+          (setq spec (magnus-headless--provider-spec 'claude request)
                 command (plist-get spec :command))
           (dolist (flag '("--safe-mode" "--restricted" "--strict-mcp-config"
                           "--system-prompt-snapshot" "--session-id"
@@ -157,7 +239,8 @@ CANDIDATE, when non-nil, models a provider-chosen launch UUID."
         (evidence (make-temp-file "magnus-birth-view-" t)))
     (unwind-protect
         (let* ((spec
-                (magnus-codex-headless-spec
+                (magnus-headless--provider-spec
+                 'codex
                  (list :purpose 'migration-birth
                        :directory default-directory
                        :evidence-directory evidence

@@ -59,20 +59,30 @@ turn creates a fresh provider session with tools, approvals, extensions, and
 writes restricted; its task and working directory point at the private lineage.
 The expected one-use receipt exists inside that file, not in the prompt; Magnus
 requires the structured receipt, a terminal provider event, a provider-confirmed
-session UUID, and native transcript evidence. It then resumes that exact session
-into a still-private native TUI. One permanent-forget transaction replaces the
-archived predecessor with that exact successor and saves only the child registry.
+native session ID, and native transcript evidence. It then resumes that exact
+session into a still-private native TUI. One permanent-forget transaction
+replaces the archived predecessor with that exact successor and saves only the
+child registry.
 Coordination and ready hooks activate after the durable swap. Failed birth kills
 the private runtime, removes its derived view and owned segment, and restores the
 predecessor; no provisional child is ever visible to ordinary Magnus subsystems.
 
 The interactive-promotion boundary is deliberately narrower than the birth
-proof. Magnus verifies the exact resume command, terminal ownership, and that the
-native process survives a bounded startup window. Claude Code and Codex do not
-currently expose a machine-readable TUI-attachment acknowledgment, so this catches
-immediate argument and launch failures but does not claim protocol-level proof
-that the resumed session has rendered. The durable birth transcript and session
-UUID remain the authoritative provider evidence.
+proof. Magnus verifies the exact resume command, terminal ownership, and that
+the native process survives a bounded startup window. The shipped Claude Code
+and Codex harnesses do not currently expose a machine-readable TUI-attachment
+acknowledgment, so this catches immediate argument and launch failures but does
+not claim protocol-level proof that the resumed session has rendered. The
+durable birth transcript and provider-validated native session ID remain the
+authoritative evidence.
+
+Migration support is capability-driven rather than provider-enumerated. A
+loaded adapter declares contract version 1 and implements source export,
+destination birth, or both. Export returns provider-neutral visible events, so
+core Magnus does not assume JSONL storage. Birth session IDs are opaque to core
+and validated by the destination adapter. Capability checks also prove the
+concrete operations before the predecessor is frozen; registering an ordinary
+headless provider alone never opts it into migration.
 
 Magnus uses Emacs's native file-lock protocol on the predecessor segment to
 serialize duplicate migration attempts and reclaim dead-process locks after a

@@ -145,10 +145,12 @@ See [Independent reviews](reviews.md) for the full flow.
 
 ## 7. Move memories between providers
 
-Put point on a Claude Code or Codex agent and press `M` when you want the other
-provider, or a different model from either provider, to continue its work. The
-migration menu accepts a destination provider and optional model and effort.
-Magnus then:
+Put point on a migration-capable agent and press `M` when you want another
+provider, or a different model from the same provider, to continue its work.
+Magnus ships this capability for Claude Code and Codex. Every loaded third-party
+adapter implementing the migration contract appears in the provider choices
+automatically. The menu accepts a destination provider and optional
+provider-defined model and effort strings. Magnus then:
 
 1. freezes the predecessor's visible text conversation after its exact terminal
    has stopped;
@@ -175,6 +177,15 @@ file attachment that it cannot port intact. It cannot recreate a provider's
 hidden reasoning, encrypted state, caches, or proprietary native session
 internals.
 
+The contract does not assume JSONL transcripts or UUID session IDs. Source
+adapters return canonical visible events from their native storage; destination
+adapters validate their own opaque session IDs, run a restricted fresh birth,
+prove its durable native evidence, and privately resume that exact session.
+Only adapters already loaded and registered in Emacs are discoverable—Magnus
+does not scan arbitrary files on `load-path`. A Gemini model exposed through an
+existing capable harness can be selected with the model field; a distinct
+Gemini CLI or internal harness needs its own provider adapter.
+
 ## Provider capability summary
 
 | Capability | Claude Code | Codex |
@@ -182,7 +193,7 @@ internals.
 | Native interactive `vterm` UI | yes | yes |
 | Durable identity and provider-session resume | yes | when captured |
 | Archive and resurrection | yes | yes |
-| Source or destination for memory migration | yes | yes |
+| Shipped source or destination for memory migration | yes | yes |
 | Shared coordination, attention, and health | yes | yes |
 | Trace viewer | recorded thinking and responses | visible journals and responses |
 | Live process suspend/resume | yes | no |

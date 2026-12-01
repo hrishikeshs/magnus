@@ -300,37 +300,31 @@ file and the caller is responsible for deleting it."
                      :null-object nil
                      :false-object nil))
 
-(defun magnus-headless--uuid-p (value)
-  "Return non-nil when VALUE is a canonical UUID string."
-  (and (stringp value)
-       (string-match-p
-        (concat "\\`[[:xdigit:]]\\{8\\}-[[:xdigit:]]\\{4\\}-"
-                "[[:xdigit:]]\\{4\\}-[[:xdigit:]]\\{4\\}-"
-                "[[:xdigit:]]\\{12\\}\\'")
-        value)))
-
 (defun magnus-headless--notify-session (process session-id &optional confirmed)
   "Record and notify PROCESS of SESSION-ID exactly once per distinct ID.
 When CONFIRMED is non-nil, SESSION-ID came from the provider event stream
 rather than from a caller-supplied resume ID.  A migration birth accepts one
-provider-confirmed UUID only; a candidate UUID is never confirmation."
+provider-confirmed native ID only; a candidate ID is never confirmation."
   (if (not (and (stringp session-id) (not (string-empty-p session-id))))
       (magnus-headless--record-error
        process 'magnus-headless-decode-errors 'session-decode-error
        "Provider emitted an invalid session ID" :value session-id)
     (let* ((request (process-get process 'magnus-headless-request))
            (birth-p (eq (plist-get request :purpose) 'migration-birth))
+           (provider (process-get process 'magnus-headless-provider))
            (previous (process-get process 'magnus-headless-session-id))
            (candidate
             (process-get process 'magnus-headless-candidate-session-id))
            (notified
             (process-get process 'magnus-headless-session-notified-p)))
       (cond
-       ((and birth-p confirmed (not (magnus-headless--uuid-p session-id)))
+       ((and birth-p confirmed
+             (not (magnus-provider-migration-session-id-p
+                   provider session-id)))
         (magnus-headless--record-error
          process 'magnus-headless-decode-errors 'session-decode-error
-         "Migration provider emitted a non-UUID session ID"
-         :value session-id))
+         "Migration provider emitted an invalid native session ID"
+         :provider provider :value session-id))
        ((and birth-p confirmed previous (not (equal previous session-id)))
         (magnus-headless--record-error
          process 'magnus-headless-decode-errors 'session-decode-error
@@ -589,9 +583,17 @@ structured-result event."
 
 (defun magnus-headless--provider-spec (provider request)
   "Return PROVIDER's generic headless launch specification for REQUEST."
-  (unless (magnus-provider-symbol-operation-p provider 'headless-spec)
-    (user-error "Provider `%s' does not support headless work" provider))
-  (magnus-provider-call-symbol provider 'headless-spec request))
+  (let ((operation
+         (if (eq (plist-get request :purpose) 'migration-birth)
+             'migration-birth-spec
+           'headless-spec)))
+    (unless (magnus-provider-symbol-operation-p provider operation)
+      (user-error
+       (if (eq operation 'migration-birth-spec)
+           "Provider `%s' does not support private migration births"
+         "Provider `%s' does not support headless work")
+       provider))
+    (magnus-provider-call-symbol provider operation request)))
 
 (defun magnus-headless--validate-spec (provider spec purpose)
   "Validate PROVIDER launch SPEC for PURPOSE and return it."
@@ -620,6 +622,15 @@ structured-result event."
                (not (memq 'session success-requires)))
       (error "Provider `%s' did not require a confirmed birth session"
              provider))
+    (when (and (eq purpose 'migration-birth)
+               (plist-get spec :session-id))
+      (error "Provider `%s' tried to resume an existing birth session"
+             provider))
+    (when-let ((candidate (and (eq purpose 'migration-birth)
+                              (plist-get spec :candidate-session-id))))
+      (unless (magnus-provider-migration-session-id-p provider candidate)
+        (error "Provider `%s' returned an invalid candidate session ID"
+               provider)))
     (plist-put (copy-sequence spec) :success-requires success-requires)))
 
 ;;;###autoload

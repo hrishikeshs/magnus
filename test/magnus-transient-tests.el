@@ -216,7 +216,7 @@ layout representation, which differs between supported Transient releases."
       (magnus-transient-migrate))
     (should
      (equal migrated
-            (list source :provider 'codex :model "gpt-next" :effort 'high)))
+            (list source :provider 'codex :model "gpt-next" :effort "high")))
     (should refreshed)
     (should-not magnus-transient--migration-context)))
 
@@ -232,7 +232,7 @@ layout representation, which differs between supported Transient releases."
           (list :instance selected :id "same-id")))
     (should-error (magnus-transient--migration-source) :type 'user-error)))
 
-(ert-deftest magnus-transient-migration-rejects-custom-source-before-menu ()
+(ert-deftest magnus-transient-migration-rejects-incapable-source-before-menu ()
   (let ((source
          (magnus-instance--create
           :id "custom" :name "custom-owl" :directory "/project"
@@ -244,6 +244,53 @@ layout representation, which differs between supported Transient releases."
                (lambda (&rest _) (setq opened t))))
       (should-error (magnus-migrate-dispatch) :type 'user-error)
       (should-not opened))))
+
+(ert-deftest magnus-transient-migration-opens-for-capable-custom-source ()
+  (let ((magnus-provider--registry
+         (copy-hash-table magnus-provider--registry))
+        (source
+         (magnus-instance--create
+          :id "gemini" :name "bright-owl" :directory "/project"
+          :provider 'gemini-fixture :status 'running))
+        opened)
+    (magnus-provider-register
+     'gemini-fixture
+     '((migration-version . magnus-provider-migration-version-1)
+       (migration-export . ignore)
+       (running-p . ignore)
+       (stop . ignore)
+       (resume . ignore)))
+    (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
+               (lambda () source))
+              ((symbol-function 'transient-setup)
+               (lambda (&rest _) (setq opened t))))
+      (magnus-migrate-dispatch)
+      (should opened))))
+
+(ert-deftest magnus-transient-migration-provider-choices-are-dynamic ()
+  (let ((magnus-provider--registry
+         (copy-hash-table magnus-provider--registry)))
+    (magnus-provider-register
+     'gemini-fixture
+     '((migration-version . magnus-provider-migration-version-1)
+       (migration-birth-spec . ignore)
+       (migration-birth-evidence-p . ignore)
+       (migration-session-id-p . stringp)
+       (migration-stage-resume . ignore)
+       (start . ignore)
+       (running-p . ignore)
+       (send . ignore)
+       (stop . ignore)
+       (resume . ignore)
+       (switch-to . ignore)))
+    (should (member "gemini-fixture"
+                    (magnus-transient--migration-provider-choices)))
+    ;; A capable harness remains selectable for a same-provider model change.
+    (should (eq (magnus-transient--migration-default-provider
+                 (magnus-instance--create
+                  :id "gemini" :name "bright-owl" :directory "/project"
+                  :provider 'gemini-fixture :status 'stopped))
+                'claude))))
 
 (ert-deftest magnus-transient-review-action-availability-follows-state ()
   (let* ((completed (magnus-test-transient--review "completed"))

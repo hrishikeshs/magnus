@@ -1147,8 +1147,6 @@ apps, plugins, hooks, MCP servers, exec rules, or approval escalation."
   "Return a Codex headless launch specification for REQUEST's purpose."
   (pcase (plist-get request :purpose)
     ('review (magnus-codex-headless-review-spec request))
-    ('migration-birth
-     (magnus-codex-headless-migration-birth-spec request))
     ('agent (user-error "Codex does not support headless agent work"))
     (purpose (user-error "Codex does not support headless purpose `%s'"
                          purpose))))
@@ -1215,9 +1213,14 @@ turn by the process-local decoder returned by
 
 (magnus-provider-register
  'codex
- '((start . magnus-codex-start)
+ '((migration-version . magnus-provider-migration-version-1)
+   (migration-export . magnus-provider-jsonl-migration-export)
+   (migration-birth-spec . magnus-codex-headless-migration-birth-spec)
+   (migration-birth-evidence-p . magnus-codex-birth-evidence-p)
+   (migration-session-id-p . magnus-provider-canonical-uuid-p)
+   (migration-stage-resume . magnus-codex-stage-resume)
+   (start . magnus-codex-start)
    (resume . magnus-codex-start)
-   (stage-resume . magnus-codex-stage-resume)
    (send . magnus-codex-send)
    (try-send . magnus-codex-try-send)
    (interrupt . magnus-codex-interrupt)
@@ -1227,8 +1230,6 @@ turn by the process-local decoder returned by
    (trace-file . magnus-codex-trace-file)
    (trace-entry . magnus-codex-trace-entry)
    (history-files . magnus-codex-history-files)
-   (birth-history-files . magnus-codex-birth-history-files)
-   (birth-evidence-p . magnus-codex-birth-evidence-p)
    (history-entry . magnus-codex-history-entry)
    (headless-spec . magnus-codex-headless-spec)))
 

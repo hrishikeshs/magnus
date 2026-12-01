@@ -24,6 +24,8 @@
 
 (declare-function magnus-process--session-jsonl-path
                   "magnus-process" (directory session-id))
+(declare-function magnus-process--spawn-with-session
+                  "magnus-process" (instance session-id &rest keys))
 
 (defvar magnus-claude-executable "claude"
   "Claude Code executable or command prefix.")
@@ -209,8 +211,6 @@ enabled so the exact confirmed session can later be promoted into a TUI."
   (pcase (plist-get request :purpose)
     ('review (magnus-claude-headless-review-spec request))
     ('agent (magnus-claude-headless-agent-spec request))
-    ('migration-birth
-     (magnus-claude-headless-migration-birth-spec request))
     (purpose (user-error "Claude does not support headless purpose `%s'"
                          purpose))))
 
@@ -453,12 +453,25 @@ newline-terminated records count as durable evidence."
               (forward-line 1))))))
     (and turn-open receipt-seen)))
 
+(defun magnus-claude-migration-stage-resume
+    (instance session-id model effort)
+  "Privately resume Claude INSTANCE at exact migration SESSION-ID.
+MODEL and EFFORT are explicit one-shot launch overrides."
+  (unless (magnus-provider-canonical-uuid-p session-id)
+    (user-error "A staged Claude resume requires an exact session UUID"))
+  (magnus-process--spawn-with-session
+   instance session-id :model model :effort effort :staged t))
+
 (magnus-provider-register
  'claude
- '((headless-spec . magnus-claude-headless-spec)
+ '((migration-version . magnus-provider-migration-version-1)
+   (migration-export . magnus-provider-jsonl-migration-export)
+   (migration-birth-spec . magnus-claude-headless-migration-birth-spec)
+   (migration-birth-evidence-p . magnus-claude-birth-evidence-p)
+   (migration-session-id-p . magnus-provider-canonical-uuid-p)
+   (migration-stage-resume . magnus-claude-migration-stage-resume)
+   (headless-spec . magnus-claude-headless-spec)
    (history-files . magnus-claude-history-files)
-   (birth-history-files . magnus-claude-history-files)
-   (birth-evidence-p . magnus-claude-birth-evidence-p)
    (history-entry . magnus-claude-history-entry)))
 
 (provide 'magnus-provider-claude)
