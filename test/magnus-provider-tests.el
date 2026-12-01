@@ -24,6 +24,25 @@
   "Return non-nil for the fake Gemini harness's opaque session IDs."
   (and (stringp value) (string-prefix-p "gemini-session/" value)))
 
+(cl-defun magnus-test--migration-provider-operations
+    (&key
+     (export 'magnus-test--gemini-migration-export)
+     (session-id-p 'magnus-test--gemini-session-id-p))
+  "Return a complete fake migration adapter operation alist.
+EXPORT and SESSION-ID-P may replace the default fake provider functions."
+  `((migration-version . magnus-provider-migration-version-1)
+    (migration-export . ,export)
+    (migration-birth-spec . ignore)
+    (migration-birth-evidence-p . ignore)
+    (migration-session-id-p . ,session-id-p)
+    (migration-stage-resume . ignore)
+    (start . ignore)
+    (running-p . ignore)
+    (send . ignore)
+    (stop . ignore)
+    (resume . ignore)
+    (switch-to . ignore)))
+
 (defun magnus-test--codex-tui (instance)
   "Create a live terminal-process stand-in for INSTANCE."
   (let* ((buffer (generate-new-buffer
@@ -1274,28 +1293,37 @@ DATE defaults to the original deterministic test fixture date."
       (should-not (string-match-p "gpt-example\|model_reasoning_effort\|add-dir"
                                   ordinary)))))
 
-(ert-deftest magnus-provider-builtins-implement-both-migration-roles ()
+(ert-deftest magnus-provider-builtins-implement-complete-migration-contract ()
   (dolist (provider '(claude codex))
-    (should (magnus-provider-migration-role-p provider 'source))
-    (should (magnus-provider-migration-role-p provider 'destination))))
+    (should (magnus-provider-migration-capable-p provider))))
+
+(ert-deftest magnus-provider-migration-version-declaration-is-pinned ()
+  (let ((magnus-provider--registry
+         (copy-hash-table magnus-provider--registry))
+        (magnus-provider-migration-contract-version 2))
+    (magnus-provider-register
+     'version-one-fixture
+     (magnus-test--migration-provider-operations))
+    (should (= (magnus-provider-migration-version-1) 1))
+    (should-not
+     (magnus-provider-migration-capable-p 'version-one-fixture))
+    (let ((message
+           (condition-case err
+               (progn
+                 (magnus-provider-require-migration-capable
+                  'version-one-fixture)
+                 nil)
+             (user-error (error-message-string err)))))
+      (should (string-match-p
+               "uses migration contract 1; Magnus requires version 2"
+               message)))))
 
 (ert-deftest magnus-provider-migration-discovery-is-dynamic-and-deterministic ()
   (let ((magnus-provider--registry
          (copy-hash-table magnus-provider--registry)))
     (magnus-provider-register
      'gemini-fixture
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-export . magnus-test--gemini-migration-export)
-       (migration-birth-spec . ignore)
-       (migration-birth-evidence-p . ignore)
-       (migration-session-id-p . magnus-test--gemini-session-id-p)
-       (migration-stage-resume . ignore)
-       (start . ignore)
-       (running-p . ignore)
-       (send . ignore)
-       (stop . ignore)
-       (resume . ignore)
-       (switch-to . ignore)))
+     (magnus-test--migration-provider-operations))
     (let ((registered (magnus-provider-registered-providers)))
       (should (equal registered
                      (sort (copy-sequence registered)
@@ -1304,9 +1332,7 @@ DATE defaults to the original deterministic test fixture date."
                                       (symbol-name right))))))
       (should (memq 'gemini-fixture registered)))
     (should (memq 'gemini-fixture
-                  (magnus-provider-migration-providers 'source)))
-    (should (memq 'gemini-fixture
-                  (magnus-provider-migration-providers 'destination)))))
+                  (magnus-provider-migration-capable-providers)))))
 
 (ert-deftest magnus-provider-migration-reports-incomplete-adapters ()
   (let ((magnus-provider--registry
@@ -1315,48 +1341,47 @@ DATE defaults to the original deterministic test fixture date."
      'export-only
      '((migration-version . magnus-provider-migration-version-1)
        (migration-export . magnus-test--gemini-migration-export)))
-    (should-not (magnus-provider-migration-role-p 'export-only 'source))
+    (should-not (magnus-provider-migration-capable-p 'export-only))
     (should
      (equal (magnus-provider-migration-missing-operations
-             'export-only 'source)
-            '(running-p stop resume)))
+             'export-only)
+            '(migration-birth-spec migration-birth-evidence-p
+              migration-session-id-p migration-stage-resume
+              start running-p send stop resume switch-to)))
     (let ((message
            (condition-case err
                (progn
-                 (magnus-provider-require-migration-role
-                  'export-only 'source)
+                 (magnus-provider-require-migration-capable 'export-only)
                  nil)
              (user-error (error-message-string err)))))
-      (should (string-match-p "running-p, stop, resume" message)))))
+      (should (string-match-p "migration-birth-spec" message))
+      (should (string-match-p "switch-to" message)))))
 
 (ert-deftest magnus-provider-migration-rejects-unbound-operation-symbols ()
   (let ((magnus-provider--registry
          (copy-hash-table magnus-provider--registry)))
     (magnus-provider-register
      'broken-migration
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-export . magnus-test--not-a-real-export)
-       (running-p . ignore)
-       (stop . ignore)
-       (resume . ignore)))
+     (magnus-test--migration-provider-operations
+      :export 'magnus-test--not-a-real-export))
     (should-not
-     (magnus-provider-migration-role-p 'broken-migration 'source))
+     (magnus-provider-migration-capable-p 'broken-migration))
     (should
      (equal (magnus-provider-migration-missing-operations
-             'broken-migration 'source)
+             'broken-migration)
             '(migration-export)))))
 
-(ert-deftest magnus-provider-migration-roles-remain-independent ()
+(ert-deftest magnus-provider-partial-migration-contracts-are-ineligible ()
   (let ((magnus-provider--registry (make-hash-table :test #'eq)))
     (magnus-provider-register
-     'source-only
+     'export-only
      '((migration-version . magnus-provider-migration-version-1)
        (migration-export . magnus-test--gemini-migration-export)
        (running-p . ignore)
        (stop . ignore)
        (resume . ignore)))
     (magnus-provider-register
-     'destination-only
+     'birth-only
      '((migration-version . magnus-provider-migration-version-1)
        (migration-birth-spec . ignore)
        (migration-birth-evidence-p . ignore)
@@ -1368,29 +1393,15 @@ DATE defaults to the original deterministic test fixture date."
        (stop . ignore)
        (resume . ignore)
        (switch-to . ignore)))
-    (should (magnus-provider-migration-role-p 'source-only 'source))
-    (should-not (magnus-provider-migration-role-p
-                 'source-only 'destination))
-    (should (magnus-provider-migration-role-p
-             'destination-only 'destination))
-    (should-not (magnus-provider-migration-role-p
-                 'destination-only 'source))))
+    (should-not (magnus-provider-migration-capable-p 'export-only))
+    (should-not (magnus-provider-migration-capable-p 'birth-only))
+    (should-not (magnus-provider-migration-capable-providers))))
 
 (ert-deftest magnus-provider-migration-default-allows-same-harness ()
   (let ((magnus-provider--registry (make-hash-table :test #'eq)))
     (magnus-provider-register
      'gemini-fixture
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-birth-spec . ignore)
-       (migration-birth-evidence-p . ignore)
-       (migration-session-id-p . magnus-test--gemini-session-id-p)
-       (migration-stage-resume . ignore)
-       (start . ignore)
-       (running-p . ignore)
-       (send . ignore)
-       (stop . ignore)
-       (resume . ignore)
-       (switch-to . ignore)))
+     (magnus-test--migration-provider-operations))
     (should (eq (magnus-provider-migration-default-destination
                  'gemini-fixture)
                 'gemini-fixture))))
@@ -1400,17 +1411,7 @@ DATE defaults to the original deterministic test fixture date."
          (copy-hash-table magnus-provider--registry)))
     (magnus-provider-register
      'aider
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-birth-spec . ignore)
-       (migration-birth-evidence-p . ignore)
-       (migration-session-id-p . stringp)
-       (migration-stage-resume . ignore)
-       (start . ignore)
-       (running-p . ignore)
-       (send . ignore)
-       (stop . ignore)
-       (resume . ignore)
-       (switch-to . ignore)))
+     (magnus-test--migration-provider-operations :session-id-p 'stringp))
     (should (eq (magnus-provider-migration-default-destination 'claude)
                 'codex))
     (should (eq (magnus-provider-migration-default-destination 'codex)
@@ -1426,11 +1427,7 @@ DATE defaults to the original deterministic test fixture date."
           :session-id "gemini-session/old")))
     (magnus-provider-register
      'gemini-fixture
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-export . magnus-test--gemini-migration-export)
-       (running-p . ignore)
-       (stop . ignore)
-       (resume . ignore)))
+     (magnus-test--migration-provider-operations))
     (should
      (equal (magnus-provider-migration-export instance)
             '((:role user :text "Question from Gemini storage"

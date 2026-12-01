@@ -67,11 +67,14 @@ Migration is deliberately different from archive and resurrection. `M` opens a
 Transient that selects the destination provider plus an optional model and
 effort. Version 0.2 ships Claude Code and Codex migration adapters and discovers
 any loaded third-party adapter implementing the versioned migration contract.
-An adapter may advertise source support, destination support, or both. A
-successful migration creates a new name, UUID, and provider-native session,
-then permanently retires the predecessor. The successor has exactly one
-immutable `memory-parent`; there is no merge, fork, reparent, or second live
-copy. A failed export or destination startup leaves the predecessor in charge.
+Migration capability is all-or-nothing: an adapter must support both exporting
+its own conversation and creating, proving, and resuming a fresh successor.
+This ensures every successor can migrate onward instead of becoming a one-way
+lineage dead end. A successful migration creates a new name, UUID, and
+provider-native session, then permanently retires the predecessor. The
+successor has exactly one immutable `memory-parent`; there is no merge, fork,
+reparent, or second live copy. A failed export or successor startup leaves the
+predecessor in charge.
 
 Status rows show ancestry as `← predecessor [provider]`. The complete lineage
 remains available from Magnus's private memory store even after the predecessor

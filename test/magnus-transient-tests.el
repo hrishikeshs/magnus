@@ -10,6 +10,21 @@
 (defconst magnus-test-transient--head-oid
   "2222222222222222222222222222222222222222")
 
+(defun magnus-test-transient--migration-operations ()
+  "Return a complete fake external migration adapter."
+  '((migration-version . magnus-provider-migration-version-1)
+    (migration-export . ignore)
+    (migration-birth-spec . ignore)
+    (migration-birth-evidence-p . ignore)
+    (migration-session-id-p . stringp)
+    (migration-stage-resume . ignore)
+    (start . ignore)
+    (running-p . ignore)
+    (send . ignore)
+    (stop . ignore)
+    (resume . ignore)
+    (switch-to . ignore)))
+
 (defun magnus-test-transient--suffix-runs-command-p (prefix key command)
   "Return non-nil when PREFIX maps KEY to COMMAND.
 Use Transient's public lookup contract instead of depending on the private
@@ -255,11 +270,7 @@ layout representation, which differs between supported Transient releases."
         opened)
     (magnus-provider-register
      'gemini-fixture
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-export . ignore)
-       (running-p . ignore)
-       (stop . ignore)
-       (resume . ignore)))
+     (magnus-test-transient--migration-operations))
     (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
                (lambda () source))
               ((symbol-function 'transient-setup)
@@ -272,17 +283,7 @@ layout representation, which differs between supported Transient releases."
          (copy-hash-table magnus-provider--registry)))
     (magnus-provider-register
      'gemini-fixture
-     '((migration-version . magnus-provider-migration-version-1)
-       (migration-birth-spec . ignore)
-       (migration-birth-evidence-p . ignore)
-       (migration-session-id-p . stringp)
-       (migration-stage-resume . ignore)
-       (start . ignore)
-       (running-p . ignore)
-       (send . ignore)
-       (stop . ignore)
-       (resume . ignore)
-       (switch-to . ignore)))
+     (magnus-test-transient--migration-operations))
     (should (member "gemini-fixture"
                     (magnus-transient--migration-provider-choices)))
     ;; A capable harness remains selectable for a same-provider model change.

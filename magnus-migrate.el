@@ -122,8 +122,8 @@
   (unless (magnus-instance-interactive-p source)
     (user-error "Headless task %s cannot become a memory parent"
                 (magnus-instance-name source)))
-  (magnus-provider-require-migration-role
-   (or (magnus-instance-provider source) 'claude) 'source)
+  (magnus-provider-require-migration-capable
+   (or (magnus-instance-provider source) 'claude))
   (unless (memq (magnus-instance-status source) '(running stopped purged))
     (user-error "Agent %s must be running, stopped, or archived"
                 (magnus-instance-name source)))
@@ -633,7 +633,7 @@ EFFORT apply to the private birth and its exact interactive promotion only."
         provider (or provider (magnus-migrate--default-provider source))
         model (magnus-migrate--option-string model "provider model")
         effort (magnus-migrate--option-string effort "reasoning effort"))
-  (magnus-provider-require-migration-role provider 'destination)
+  (magnus-provider-require-migration-capable provider)
   (when (and (called-interactively-p 'interactive)
              (not (yes-or-no-p
                    (format

@@ -78,19 +78,19 @@ and either return its terminal buffer or record the exact runtime owner during
 startup. Follow the Codex adapter's transaction-owner pattern so stale startup
 callbacks cannot claim a replacement terminal.
 
-Migration is an optional, versioned adapter contract. A source provides
-`migration-version` and `migration-export`; the export returns canonical visible
-user/assistant events, so the native transcript may live in JSONL, SQLite, an
-API, or another format. Magnus calls it after the source terminal has stopped,
-so exact-session history must remain available offline. External sources also
-provide their ordinary running, stop, and resume lifecycle for freeze and
-rollback. A destination provides `migration-birth-spec`,
+Migration is an optional, versioned adapter contract. A migration-capable
+provider implements the complete contract: `migration-version`,
+`migration-export`, `migration-birth-spec`,
 `migration-birth-evidence-p`, `migration-session-id-p`, and
-`migration-stage-resume`. External destinations also need their ordinary start,
-running, send, stop, resume, and switch-to lifecycle so the committed successor
-is immediately usable. Loaded adapters that implement a complete role appear in
-the migration menu automatically; partial adapters remain usable for their
-other Magnus features.
+`migration-stage-resume`. Export returns canonical visible user/assistant
+events, so the native transcript may live in JSONL, SQLite, an API, or another
+format. Magnus calls it after the predecessor terminal has stopped, so exact
+session history must remain available offline. External providers also supply
+their ordinary start, running, send, stop, resume, and switch-to lifecycle for
+freeze, rollback, and a usable successor. Loaded adapters that implement this
+complete contract appear in the migration menu automatically; partial adapters
+remain usable for their other Magnus features but cannot create a one-way
+migration dead end.
 
 See [`magnus-provider.el`](magnus-provider.el) for the small dispatch interface
 and [`magnus-provider-codex.el`](magnus-provider-codex.el) for a complete
@@ -110,11 +110,11 @@ session metadata under `~/.magnus/forgotten-agents/` for historical recovery.
 Press `M` on an agent to replace it with a newly named agent backed by another
 provider or model. Magnus ships complete migration adapters for Claude Code and
 Codex, and discovers every loaded provider adapter implementing the migration
-contract—including a Gemini or internal harness adapter—as a source,
-destination, or both. It freezes the predecessor's visible text conversation,
-creates a fresh identity, and gives the successor one immutable memory-parent
-pointer. The predecessor is permanently retired rather than left as a second
-resumable copy.
+contract—including a Gemini or internal harness adapter. Every capable provider
+can both inherit a lineage and hand it onward in a later migration. Magnus
+freezes the predecessor's visible text conversation, creates a fresh identity,
+and gives the successor one immutable memory-parent pointer. The predecessor is
+permanently retired rather than left as a second resumable copy.
 
 Repeated migrations form a linear ancestry such as
 `calm-hare → keen-owl → swift-wolf`. Canonical conversation segments are stored

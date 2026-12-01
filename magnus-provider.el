@@ -27,14 +27,15 @@
 (defconst magnus-provider-migration-contract-version 1
   "Migration adapter contract version understood by this Magnus release.")
 
-(defconst magnus-provider--migration-source-operations
-  '(migration-export)
-  "Provider operations required by migration sources.")
+(defconst magnus-provider--migration-operations
+  '(migration-version migration-export migration-birth-spec
+    migration-birth-evidence-p migration-session-id-p
+    migration-stage-resume)
+  "Operations required from every migration-capable provider.")
 
-(defconst magnus-provider--migration-destination-operations
-  '(migration-birth-spec migration-birth-evidence-p
-    migration-session-id-p migration-stage-resume)
-  "Provider operations required by migration destinations.")
+(defconst magnus-provider--migration-lifecycle-operations
+  '(start running-p send stop resume switch-to)
+  "Interactive lifecycle required from external migration providers.")
 
 (defun magnus-provider-register (provider operations)
   "Register PROVIDER with operation alist OPERATIONS.
@@ -124,87 +125,74 @@ provider does not implement OPERATION."
 ;;; Migration capabilities
 
 (defun magnus-provider-migration-version-1 ()
-  "Return the migration contract version implemented by this adapter.
+  "Return migration contract version 1 implemented by this adapter.
 Providers register this function under the `migration-version' operation when
-they implement one or both migration roles."
-  magnus-provider-migration-contract-version)
+they implement the complete migration contract."
+  1)
 
-(defun magnus-provider--migration-role-operations (provider role)
-  "Return operations required from PROVIDER for migration ROLE."
+(defun magnus-provider--migration-required-operations (provider)
+  "Return every migration operation required from PROVIDER."
   (append
-   (pcase role
-     ('source magnus-provider--migration-source-operations)
-     ('destination magnus-provider--migration-destination-operations)
-     (_ (error "Unknown migration provider role: %S" role)))
+   magnus-provider--migration-operations
    ;; Claude's interactive lifecycle predates provider dispatch and remains in
-   ;; `magnus-process'.  Every external source must support transactional stop
-   ;; and rollback; every external destination must remain resumable after its
-   ;; staged terminal becomes public.
+   ;; `magnus-process'.  Every external migration provider must support both
+   ;; transactional predecessor rollback and the successor's public lifecycle.
    (unless (eq provider 'claude)
-     (pcase role
-       ('source '(running-p stop resume))
-       ('destination '(start running-p send stop resume switch-to))))))
+     magnus-provider--migration-lifecycle-operations)))
 
-(defun magnus-provider--migration-version (provider)
-  "Return PROVIDER's declared migration contract version, or nil."
-  (when (magnus-provider-symbol-operation-p provider 'migration-version)
-    (magnus-provider-call-symbol provider 'migration-version)))
+(defun magnus-provider-migration-missing-operations (provider)
+  "Return migration contract operations missing from PROVIDER."
+  (magnus-provider--load-symbol provider)
+  (let ((operations (gethash provider magnus-provider--registry)))
+    (cl-remove-if
+     (lambda (operation)
+       (functionp (alist-get operation operations)))
+     (magnus-provider--migration-required-operations provider))))
 
-(defun magnus-provider-migration-missing-operations (provider role)
-  "Return migration operations missing from PROVIDER for ROLE."
-  (let (missing)
-    (dolist (operation
-             (magnus-provider--migration-role-operations provider role))
-      (unless (magnus-provider-symbol-operation-p provider operation)
-        (push operation missing)))
-    (nreverse missing)))
+(defun magnus-provider-require-migration-capable (provider)
+  "Return PROVIDER after proving its complete migration capability.
+Signal `user-error' with a concrete adapter diagnostic otherwise."
+  (unless (symbolp provider)
+    (user-error "Migration provider must be a symbol: %S" provider))
+  (let ((missing
+         (condition-case err
+             (magnus-provider-migration-missing-operations provider)
+           (error
+            (user-error "Provider `%s' migration adapter failed to load: %s"
+                        provider (error-message-string err))))))
+    (when missing
+      (user-error
+       "Provider `%s' is missing migration operations: %s"
+       provider (mapconcat #'symbol-name missing ", "))))
+  (let ((version
+         (condition-case err
+             (magnus-provider-call-symbol provider 'migration-version)
+           (error
+            (user-error "Provider `%s' migration declaration failed: %s"
+                        provider (error-message-string err))))))
+    (unless (eq version magnus-provider-migration-contract-version)
+      (user-error
+       "Provider `%s' uses migration contract %S; Magnus requires version %d"
+       provider version magnus-provider-migration-contract-version)))
+  provider)
 
-(defun magnus-provider-migration-role-p (provider role)
-  "Return non-nil when PROVIDER implements migration ROLE.
-Support is explicit: the adapter must declare the current migration contract
-version and implement every concrete operation for ROLE.  Errors from a broken
-unrelated adapter do not make the provider selection menu unusable."
+(defun magnus-provider-migration-capable-p (provider)
+  "Return non-nil when PROVIDER implements the complete migration contract.
+Errors from a broken unrelated adapter do not make the provider selection menu
+unusable."
   (condition-case err
-      (and (eq (magnus-provider--migration-version provider)
-               magnus-provider-migration-contract-version)
-           (null (magnus-provider-migration-missing-operations provider role)))
+      (and (null (magnus-provider-migration-missing-operations provider))
+           (eq (magnus-provider-call-symbol provider 'migration-version)
+               magnus-provider-migration-contract-version))
     (error
      (message "Magnus: provider `%s' migration capability failed: %s"
               provider (error-message-string err))
      nil)))
 
-(defun magnus-provider-require-migration-role (provider role)
-  "Return PROVIDER after proving it implements migration ROLE.
-Signal `user-error' with a concrete adapter diagnostic otherwise."
-  (unless (symbolp provider)
-    (user-error "Migration provider must be a symbol: %S" provider))
-  (let ((version (condition-case err
-                     (magnus-provider--migration-version provider)
-                   (error
-                    (user-error
-                     "Provider `%s' migration declaration failed: %s"
-                     provider (error-message-string err))))))
-    (unless version
-      (user-error
-       "Provider `%s' does not advertise migration %s support"
-       provider role))
-    (unless (eq version magnus-provider-migration-contract-version)
-      (user-error
-       "Provider `%s' uses migration contract %S; Magnus requires version %d"
-       provider version magnus-provider-migration-contract-version)))
-  (when-let ((missing
-              (magnus-provider-migration-missing-operations provider role)))
-    (user-error
-     "Provider `%s' is missing migration %s operations: %s"
-     provider role
-     (mapconcat #'symbol-name missing ", ")))
-  provider)
-
-(defun magnus-provider-migration-providers (role)
-  "Return registered providers implementing migration ROLE."
+(defun magnus-provider-migration-capable-providers ()
+  "Return registered providers implementing complete memory migration."
   (cl-remove-if-not
-   (lambda (provider)
-     (magnus-provider-migration-role-p provider role))
+   #'magnus-provider-migration-capable-p
    (magnus-provider-registered-providers)))
 
 (defun magnus-provider-migration-default-destination (source-provider)
@@ -213,7 +201,7 @@ Preserve the Claude-to-Codex and Codex-to-Claude defaults when available, then
 prefer the first capable provider different from the source.  Fall back to the
 same provider only when it is the sole destination, preserving migrations that
 change model while keeping the harness."
-  (let* ((providers (magnus-provider-migration-providers 'destination))
+  (let* ((providers (magnus-provider-migration-capable-providers))
          (builtin-preference
           (pcase source-provider
             ('claude 'codex)
@@ -225,7 +213,7 @@ change model while keeping the harness."
         other
         (and (memq source-provider providers) source-provider)
         (user-error
-         "No registered provider supports migration destinations"))))
+         "No registered provider supports complete memory migration"))))
 
 (defun magnus-provider-migration-export (instance)
   "Return canonical portable visible events exported from INSTANCE.
@@ -236,7 +224,7 @@ calls this after stopping the source terminal, so native history must remain
 available without a live provider process."
   (let* ((provider (or (magnus-instance-provider instance) 'claude))
          (_eligible
-          (magnus-provider-require-migration-role provider 'source))
+          (magnus-provider-require-migration-capable provider))
          (events
           (magnus-provider-call-symbol provider 'migration-export instance)))
     (unless (proper-list-p events)

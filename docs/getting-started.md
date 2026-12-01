@@ -177,10 +177,12 @@ file attachment that it cannot port intact. It cannot recreate a provider's
 hidden reasoning, encrypted state, caches, or proprietary native session
 internals.
 
-The contract does not assume JSONL transcripts or UUID session IDs. Source
-adapters return canonical visible events from their native storage; destination
-adapters validate their own opaque session IDs, run a restricted fresh birth,
-prove its durable native evidence, and privately resume that exact session.
+The complete contract does not assume JSONL transcripts or UUID session IDs.
+Each migration-capable adapter returns canonical visible events from its native
+storage, validates its own opaque session IDs, runs a restricted fresh birth,
+proves its durable native evidence, and privately resumes that exact session.
+Because every capable adapter implements both halves of the transaction, an
+agent that inherits a lineage can hand it onward in a later migration.
 Only adapters already loaded and registered in Emacs are discoverable—Magnus
 does not scan arbitrary files on `load-path`. A Gemini model exposed through an
 existing capable harness can be selected with the model field; a distinct
@@ -193,7 +195,7 @@ Gemini CLI or internal harness needs its own provider adapter.
 | Native interactive `vterm` UI | yes | yes |
 | Durable identity and provider-session resume | yes | when captured |
 | Archive and resurrection | yes | yes |
-| Shipped source or destination for memory migration | yes | yes |
+| Complete memory migration adapter | yes | yes |
 | Shared coordination, attention, and health | yes | yes |
 | Trace viewer | recorded thinking and responses | visible journals and responses |
 | Live process suspend/resume | yes | no |

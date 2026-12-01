@@ -71,9 +71,9 @@ Reject a stale transient instead of migrating a replacement identity."
        'claude)))
 
 (defun magnus-transient--migration-provider-choices ()
-  "Return registered migration destination provider names."
+  "Return registered migration-capable provider names."
   (mapcar #'symbol-name
-          (magnus-provider-migration-providers 'destination)))
+          (magnus-provider-migration-capable-providers)))
 
 (defun magnus-transient--migration-heading ()
   "Describe the immutable source selected for migration."
@@ -99,10 +99,10 @@ Reject a stale transient instead of migrating a replacement identity."
          (or (magnus-status--get-instance-at-point)
              (magnus-status--selection-error
               "an agent row" "migrate it into a new identity"))))
-    (magnus-provider-require-migration-role
-     (or (magnus-instance-provider instance) 'claude) 'source)
-    (unless (magnus-provider-migration-providers 'destination)
-      (user-error "No registered provider supports migration destinations"))
+    (magnus-provider-require-migration-capable
+     (or (magnus-instance-provider instance) 'claude))
+    (unless (magnus-provider-migration-capable-providers)
+      (user-error "No registered provider supports complete memory migration"))
     (setq magnus-transient--migration-context
           (list :instance instance
                 :id (magnus-instance-id instance)

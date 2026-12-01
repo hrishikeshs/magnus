@@ -211,6 +211,40 @@
       (should (magnus-migrate--claim-replacement source child token))
       (should-not (magnus-migrate--claim-replacement source child token)))))
 
+(ert-deftest magnus-migrate-rejects-one-way-provider-before-source-freeze ()
+  (magnus-test-migrate--isolated
+    (let ((magnus-provider--registry
+           (copy-hash-table magnus-provider--registry))
+          (source (magnus-test-migrate--source temporary-file-directory))
+          frozen child-created)
+      (setq magnus-instances (list source))
+      ;; This adapter could accept a lineage under the old split-capability
+      ;; design, but cannot export it for the next migration.
+      (magnus-provider-register
+       'one-way-fixture
+       '((migration-version . magnus-provider-migration-version-1)
+         (migration-birth-spec . ignore)
+         (migration-birth-evidence-p . ignore)
+         (migration-session-id-p . stringp)
+         (migration-stage-resume . ignore)
+         (start . ignore)
+         (running-p . ignore)
+         (send . ignore)
+         (stop . ignore)
+         (resume . ignore)
+         (switch-to . ignore)))
+      (cl-letf (((symbol-function 'magnus-migrate--freeze-source)
+                 (lambda (&rest _) (setq frozen t)))
+                ((symbol-function 'magnus-instances-create-child)
+                 (lambda (&rest _) (setq child-created t))))
+        (should-error
+         (magnus-migrate source :provider 'one-way-fixture)
+         :type 'user-error)
+        (should-not frozen)
+        (should-not child-created)
+        (should (eq (magnus-instances-get (magnus-instance-id source))
+                    source))))))
+
 (ert-deftest magnus-migrate-private-birth-requires-exact-receipt-and-native-history ()
   (magnus-test-migrate--isolated
     (let* ((root (make-temp-file "magnus-birth-controller-" t))

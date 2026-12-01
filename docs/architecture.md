@@ -77,12 +77,14 @@ durable birth transcript and provider-validated native session ID remain the
 authoritative evidence.
 
 Migration support is capability-driven rather than provider-enumerated. A
-loaded adapter declares contract version 1 and implements source export,
-destination birth, or both. Export returns provider-neutral visible events, so
-core Magnus does not assume JSONL storage. Birth session IDs are opaque to core
-and validated by the destination adapter. Capability checks also prove the
-concrete operations before the predecessor is frozen; registering an ordinary
-headless provider alone never opts it into migration.
+loaded adapter declares contract version 1 and implements the complete export,
+fresh-birth evidence, session-validation, and staged-resume contract. Export
+returns provider-neutral visible events, so core Magnus does not assume JSONL
+storage. Birth session IDs are opaque to core and validated by the adapter.
+Requiring the whole contract ensures that every successor can later export its
+lineage again instead of becoming a one-way dead end. Capability checks prove
+the concrete operations before the predecessor is frozen; registering an
+ordinary headless provider alone never opts it into migration.
 
 Magnus uses Emacs's native file-lock protocol on the predecessor segment to
 serialize duplicate migration attempts and reclaim dead-process locks after a
