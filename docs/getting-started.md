@@ -143,6 +143,38 @@ The typical hands-on loop is:
 Reviews require a Git repository, a clean author worktree, and committed work.
 See [Independent reviews](reviews.md) for the full flow.
 
+## 7. Move memories between providers
+
+Put point on a Claude Code or Codex agent and press `M` when you want the other
+provider, or a different model from either provider, to continue its work. The
+migration menu accepts a destination provider and optional model and effort.
+Magnus then:
+
+1. freezes the predecessor's visible text conversation after its exact terminal
+   has stopped;
+2. creates a fresh name and UUID outside the live instance registry;
+3. runs a restricted, read-only birth turn that proves access to the inherited
+   lineage and yields a provider-confirmed resumable session;
+4. resumes that exact session into a private native terminal; and
+5. atomically replaces the predecessor with the successor only while that
+   exact runtime is still alive.
+
+The newborn's transactional first turn is read-only and headless: it reads the
+inherited lineage and returns a one-use receipt stored only in that file. It is
+not registered, so ordinary coordination, presence, attention, persistence,
+and automatic approval code cannot observe it before predecessor retirement.
+
+The new agent is a successor, not a renamed or forked copy. Historical
+authorship stays with the predecessor, while the successor receives the facts,
+commitments, and unfinished work needed to continue. If export or startup
+fails, Magnus restores the predecessor and does not commit the migration.
+
+Migration preserves visible user and assistant text, including visible
+engineering journals. It refuses migration when it detects a visible image or
+file attachment that it cannot port intact. It cannot recreate a provider's
+hidden reasoning, encrypted state, caches, or proprietary native session
+internals.
+
 ## Provider capability summary
 
 | Capability | Claude Code | Codex |
@@ -150,6 +182,7 @@ See [Independent reviews](reviews.md) for the full flow.
 | Native interactive `vterm` UI | yes | yes |
 | Durable identity and provider-session resume | yes | when captured |
 | Archive and resurrection | yes | yes |
+| Source or destination for memory migration | yes | yes |
 | Shared coordination, attention, and health | yes | yes |
 | Trace viewer | recorded thinking and responses | visible journals and responses |
 | Live process suspend/resume | yes | no |

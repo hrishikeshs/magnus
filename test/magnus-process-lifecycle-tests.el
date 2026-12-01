@@ -2110,6 +2110,48 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
       (should (eq (magnus-instance-kind instance) 'headless))
       (should-not (magnus-instance-buffer instance)))))
 
+(ert-deftest magnus-process-resurrect-rejects-migration-reservation ()
+  "An ordinary resurrection cannot race a private successor birth."
+  (magnus-test-process-lifecycle--isolated
+    (let ((instance
+           (magnus-instances-create default-directory "reserved-parent")))
+      (magnus-instances-update
+       instance :status 'purged :session-id "reserved-session" :purged-at 10.0)
+      (cl-letf (((symbol-function 'magnus-migrate-active-p)
+                 (lambda (candidate) (eq candidate instance)))
+                ((symbol-function 'magnus-provider-external-p)
+                 (lambda (_candidate)
+                   (ert-fail "reservation must be checked before dispatch"))))
+        (should-error (magnus-process-resurrect-purged instance)
+                      :type 'user-error))
+      (should (eq (magnus-instance-status instance) 'purged)))))
+
+(ert-deftest magnus-process-migration-resurrection-authority-is-not-reentrant ()
+  "Migration rollback authority is explicit and cannot reach a nested public call."
+  (magnus-test-process-lifecycle--isolated
+    (let ((instance
+           (magnus-instances-create default-directory "reserved-rollback"))
+          nested-error)
+      (magnus-instances-update
+       instance :status 'purged :session-id "reserved-session" :purged-at 10.0)
+      (cl-letf (((symbol-function 'magnus-migrate-active-p)
+                 (lambda (candidate) (eq candidate instance)))
+                ((symbol-function 'magnus-process--coord-ownership-snapshot)
+                 (lambda (&rest _arguments) nil))
+                ((symbol-function 'magnus-coord-register-agent)
+                 (lambda (&rest _arguments)
+                   (setq nested-error
+                         (should-error
+                          (magnus-process-resurrect-purged instance)
+                          :type 'user-error))))
+                ((symbol-function 'magnus-provider-external-p)
+                 (lambda (_candidate) nil))
+                ((symbol-function 'magnus-process--spawn-with-session)
+                 (lambda (&rest _arguments) nil)))
+        (should (eq (magnus-process--resurrect-purged instance t) instance)))
+      (should nested-error)
+      (should (eq (magnus-instance-status instance) 'running)))))
+
 (ert-deftest magnus-process-switch-replaces-a-processless-terminal ()
   (magnus-test-process-lifecycle--isolated
     (let* ((name (format "replace-terminal-%s"

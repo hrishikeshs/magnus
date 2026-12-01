@@ -146,6 +146,15 @@ layout representation, which differs between supported Transient releases."
 (ert-deftest magnus-transient-review-menus-expose-the-complete-workflow ()
   (should
    (magnus-test-transient--suffix-runs-command-p
+    'magnus-dispatch "M" 'magnus-migrate-dispatch))
+  (should
+   (magnus-test-transient--suffix-runs-command-p
+    'magnus-instance-dispatch "M" 'magnus-migrate-dispatch))
+  (should
+   (magnus-test-transient--suffix-runs-command-p
+    'magnus-migrate-menu "RET" 'magnus-transient-migrate))
+  (should
+   (magnus-test-transient--suffix-runs-command-p
     'magnus-dispatch "K" 'magnus-status-forget-archived))
   (should
    (magnus-test-transient--suffix-runs-command-p
@@ -186,6 +195,55 @@ layout representation, which differs between supported Transient releases."
       (should (eq (oref suffix inapt-if) (nth 3 entry)))))
   (should (equal (magnus-transient--review-rereview-description)
                  "Ask author for the next committed round")))
+
+(ert-deftest magnus-transient-migration-defaults-opposite-and-forwards-options ()
+  (let* ((source
+          (magnus-instance--create
+           :id "source" :name "swift-wolf" :directory "/project"
+           :provider 'claude :status 'running))
+         (magnus-instances (list source))
+         (magnus-transient--migration-context
+          (list :instance source :id "source" :name "swift-wolf"
+                :provider 'claude))
+         migrated refreshed)
+    (cl-letf (((symbol-function 'transient-args)
+               (lambda (_prefix) '("--model=gpt-next" "--effort=high")))
+              ((symbol-function 'yes-or-no-p) (lambda (_prompt) t))
+              ((symbol-function 'magnus-migrate)
+               (lambda (&rest arguments) (setq migrated arguments)))
+              ((symbol-function 'magnus-status-refresh)
+               (lambda () (setq refreshed t))))
+      (magnus-transient-migrate))
+    (should
+     (equal migrated
+            (list source :provider 'codex :model "gpt-next" :effort 'high)))
+    (should refreshed)
+    (should-not magnus-transient--migration-context)))
+
+(ert-deftest magnus-transient-migration-rejects-a-replaced-source-object ()
+  (let* ((selected
+          (magnus-instance--create
+           :id "same-id" :name "swift-wolf" :directory "/project"))
+         (replacement
+          (magnus-instance--create
+           :id "same-id" :name "keen-owl" :directory "/project"))
+         (magnus-instances (list replacement))
+         (magnus-transient--migration-context
+          (list :instance selected :id "same-id")))
+    (should-error (magnus-transient--migration-source) :type 'user-error)))
+
+(ert-deftest magnus-transient-migration-rejects-custom-source-before-menu ()
+  (let ((source
+         (magnus-instance--create
+          :id "custom" :name "custom-owl" :directory "/project"
+          :provider 'custom :status 'running))
+        opened)
+    (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
+               (lambda () source))
+              ((symbol-function 'transient-setup)
+               (lambda (&rest _) (setq opened t))))
+      (should-error (magnus-migrate-dispatch) :type 'user-error)
+      (should-not opened))))
 
 (ert-deftest magnus-transient-review-action-availability-follows-state ()
   (let* ((completed (magnus-test-transient--review "completed"))

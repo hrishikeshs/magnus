@@ -308,8 +308,9 @@
             (cl-letf (((symbol-function 'magnus-persistence-save)
                        (lambda ()
                          (cl-incf saves)
-                         (when (= saves 1)
-                           (error "simulated state write failure")))))
+                         (if (= saves 1)
+                             (error "simulated state write failure")
+                           t))))
               (should-error
                (magnus-forget-archived-instances (list instance))
                :type 'error))
@@ -411,9 +412,15 @@
                     (if (= saves 1)
                         (error "simulated commit write failure")
                       (funcall real-save)))))
-              (should-error
-               (magnus-forget-archived-instances (list first second))
-               :type 'error))
+              (let ((condition
+                     (should-error
+                      (magnus-forget-archived-instances (list first second))
+                      :type 'magnus-forget-committed)))
+                (should
+                 (string-match-p "simulated commit write failure"
+                                 (error-message-string condition)))
+                (should (equal (car (last condition))
+                               '(error "simulated commit write failure")))))
             (should (= saves 2))
             ;; SECOND moved once on the happy path and once more after its
             ;; successful rollback had to be reversed.
@@ -530,6 +537,37 @@
              :type 'user-error)
             (should (equal magnus-instances (list current)))
             (should-not (file-exists-p magnus-forgotten-agents-directory)))
+        (delete-directory root t)))))
+
+(ert-deftest magnus-forget-post-commit-quit-reports-committed-outcome ()
+  (magnus-test-forget--isolated
+    (let* ((root (make-temp-file "magnus-forget-postcommit-quit-" t))
+           (project (expand-file-name "project" root))
+           (magnus-forgotten-agents-directory
+            (expand-file-name "graveyard" root))
+           (magnus-state-file (expand-file-name "magnus/state.el" root))
+           (magnus-agents-index-file
+            (expand-file-name "magnus/agents-index.el" root))
+           (magnus-attention-data-file
+            (expand-file-name "magnus/attention.el" root))
+           (instance
+            (magnus-test-forget--instance project "agent-1" "calm-owl"))
+           (home (magnus-test-forget--home instance)))
+      (unwind-protect
+          (progn
+            (make-directory home t)
+            (with-temp-file (expand-file-name "memory.md" home)
+              (insert "remember me"))
+            (setq magnus-instances (list instance))
+            (cl-letf (((symbol-function 'magnus-forget--post-commit)
+                       (lambda (_plans) (signal 'quit nil))))
+              (should-error
+               (magnus-forget-archived-instances (list instance))
+               :type 'magnus-forget-committed))
+            (should-not magnus-instances)
+            (should-not (file-exists-p home))
+            (should (equal (magnus-test-forget--read-form magnus-state-file)
+                           nil)))
         (delete-directory root t)))))
 
 (provide 'magnus-forget-tests)

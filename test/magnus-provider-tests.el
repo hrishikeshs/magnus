@@ -7,6 +7,7 @@
 (require 'magnus-instances)
 (require 'magnus-provider)
 (require 'magnus-provider-codex)
+(require 'magnus-process)
 (require 'magnus-trace)
 (require 'magnus-coord)
 (require 'magnus-health)
@@ -1087,6 +1088,179 @@ DATE defaults to the original deterministic test fixture date."
           (magnus-health--check-instance instance)
           (should (eq (magnus-health-get instance) 'ok)))
       (magnus-test--delete-terminal terminal))))
+
+(ert-deftest magnus-provider-claude-history-is-exact-and-visible-only ()
+  "Claude export uses its captured session and strips provider protocol."
+  (let* ((file (make-temp-file "magnus-claude-history-"))
+         (instance (magnus-instances-create "/tmp/project" "old-owl" 'claude)))
+    (unwind-protect
+        (progn
+          (magnus-instances-update instance :session-id "claude-session")
+          (cl-letf (((symbol-function 'magnus-process--session-jsonl-path)
+                     (lambda (directory session-id)
+                       (should (equal directory "/tmp/project"))
+                       (should (equal session-id "claude-session"))
+                       file)))
+            (should (equal (magnus-provider-history-files instance)
+                           (list file))))
+          (should
+           (equal
+            (magnus-provider-history-entry
+             instance
+             '((type . "user")
+               (timestamp . "2026-12-01T01:02:03Z")
+               (message . ((role . "user") (content . "Question")))))
+            '(:role user :text "Question"
+              :timestamp "2026-12-01T01:02:03Z")))
+          (should
+           (equal
+            (magnus-provider-history-entry
+             instance
+             '((type . "assistant")
+               (message
+                . ((role . "assistant")
+                   (content
+                    . [((type . "thinking") (thinking . "native-private"))
+                       ((type . "text")
+                        (text . "[thinking]\nvisible journal\n[end-thinking]"))
+                       ((type . "tool_use") (name . "Read"))
+                       ((type . "text") (text . "Final answer"))])))))
+            '(:role assistant
+              :text "[thinking]\nvisible journal\n[end-thinking]\n\nFinal answer"
+              :timestamp nil)))
+          (dolist
+              (entry
+               '(((type . "assistant") (isSidechain . t)
+                  (message . ((role . "assistant")
+                              (content . "sidechain"))))
+                 ((type . "user") (isMeta . t)
+                  (message . ((role . "user") (content . "metadata"))))
+                 ((type . "user")
+                  (message . ((role . "user")
+                              (content . [((type . "tool_result")
+                                           (content . "tool bytes"))]))))
+                 ((type . "summary") (summary . "provider summary"))))
+            (should-not (magnus-provider-history-entry instance entry)))
+          (should-error
+           (magnus-provider-history-entry
+            instance
+            '((type . "user")
+              (message . ((role . "user")
+                          (content . [((type . "image")
+                                       (source . "opaque"))])))))
+           :type 'user-error))
+      (delete-file file))))
+
+(ert-deftest magnus-provider-claude-history-rejects-session-traversal ()
+  (let ((instance (magnus-instances-create "/tmp/project" "unsafe-owl" 'claude)))
+    (magnus-instances-update instance :session-id "../outside")
+    (should-error (magnus-provider-history-files instance) :type 'user-error)))
+
+(ert-deftest magnus-provider-claude-safe-missing-history-remains-unavailable ()
+  (let* ((home (make-temp-file "magnus-claude-missing-home-" t))
+         (project (make-temp-file "magnus-claude-missing-project-" t))
+         (process-environment (copy-sequence process-environment)))
+    (unwind-protect
+        (progn
+          (setenv "HOME" home)
+          (should-not
+           (magnus-process--session-jsonl-path project "safe-legacy-session")))
+      (delete-directory home t)
+      (delete-directory project t))))
+
+(ert-deftest magnus-provider-codex-history-follows-stable-session-linearly ()
+  "Codex export includes root and continuations, excluding other threads."
+  (let* ((home (make-temp-file "magnus-codex-history-" t))
+         (sessions-root (expand-file-name "sessions" home))
+         (process-environment (copy-sequence process-environment))
+         (session-id "019f-root")
+         (instance (magnus-instances-create "/tmp/project" "new-owl" 'codex))
+         root continuation unrelated subagent)
+    (unwind-protect
+        (progn
+          (setenv "CODEX_HOME" home)
+          (setq root
+                (magnus-test--write-codex-rollout
+                 sessions-root session-id "/tmp/project" "root"
+                 nil nil nil "2026/11/30"))
+          (setq continuation
+                (magnus-test--write-codex-rollout
+                 sessions-root "019f-next" "/tmp/project" "next"
+                 nil nil session-id "2026/12/01"))
+          (setq unrelated
+                (magnus-test--write-codex-rollout
+                 sessions-root "other" "/tmp/project" "other"
+                 nil nil nil "2026/12/01"))
+          (setq subagent
+                (magnus-test--write-codex-rollout
+                 sessions-root "subagent" "/tmp/project" "side"
+                 "parent-thread" nil session-id "2026/12/01"))
+          (set-file-times root (seconds-to-time 100))
+          (set-file-times continuation (seconds-to-time 200))
+          (set-file-times unrelated (seconds-to-time 150))
+          (set-file-times subagent (seconds-to-time 250))
+          (magnus-instances-update instance :session-id session-id)
+          (should (equal (magnus-provider-history-files instance)
+                         (list root continuation)))
+          (should (equal (magnus-provider-birth-history-files instance)
+                         (list root))))
+      (delete-directory home t))))
+
+(ert-deftest magnus-provider-codex-history-normalizes-visible-events ()
+  (let ((instance (magnus-instances-create "/tmp" "history-codex" 'codex))
+        (journal (concat "[thinking]\nHypothesis\n[end-thinking]\n"
+                         "[response]\nAnswer\n[end-response]")))
+    (magnus-instances-update instance :session-id "codex-session")
+    (should
+     (equal
+      (magnus-provider-history-entry
+       instance
+       (json-parse-string
+        (magnus-test--codex-event-line "agent_message" journal)
+        :object-type 'alist))
+      (list :role 'assistant :text journal
+            :timestamp "2026-07-11T08:00:00.000Z")))
+    (dolist (entry
+             '(((type . "response_item")
+                (payload . ((type . "reasoning")
+                            (encrypted_content . "cipher"))))
+               ((type . "event_msg")
+                (payload . ((type . "tool_call") (message . "Read"))))
+               ((type . "event_msg")
+                (payload . ((type . "agent_message") (message . ""))))))
+      (should-not (magnus-provider-history-entry instance entry)))))
+
+(ert-deftest magnus-provider-codex-history-refuses-unportable-attachments ()
+  (let ((instance (magnus-instances-create "/tmp" "image-codex" 'codex)))
+    (should-error
+     (magnus-provider-history-entry
+      instance
+      '((type . "response_item")
+        (payload . ((type . "message")
+                    (role . "user")
+                    (content . [((type . "input_text") (text . "Look"))
+                                ((type . "input_image")
+                                 (image_url . "data:image/png,..."))])))))
+     :type 'user-error)))
+
+(ert-deftest magnus-codex-promotion-options-do-not-leak-into-resume ()
+  (let* ((instance
+          (magnus-instances-create
+           "/tmp/project with spaces" "migrated-codex" 'codex)))
+    (magnus-instances-update instance :session-id "thread-1")
+    (let ((promoted
+           (magnus-codex--tui-command
+            instance nil "gpt-example" 'high)))
+      (dolist (argument '("--model" "gpt-example"
+                          "model_reasoning_effort=\"high\""))
+        (should (string-match-p
+                 (regexp-quote (shell-quote-argument argument)) promoted))))
+    (let ((ordinary (magnus-codex--tui-command instance "next")))
+      (should (string-match-p "resume" ordinary))
+      (should (string-match-p
+               (regexp-quote (shell-quote-argument "next")) ordinary))
+      (should-not (string-match-p "gpt-example\|model_reasoning_effort\|add-dir"
+                                  ordinary)))))
 
 (provide 'magnus-provider-tests)
 ;;; magnus-provider-tests.el ends here

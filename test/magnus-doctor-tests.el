@@ -155,6 +155,38 @@
         (should (string-match-p "archived agent"
                                 (magnus-doctor-check-detail check)))))))
 
+(ert-deftest magnus-doctor-validates-inherited-memory-lineage ()
+  (let ((instance
+         (magnus-instance--create
+          :id "child" :name "keen-owl" :directory "/project"
+          :memory-parent-id "parent")))
+    (cl-letf (((symbol-function 'magnus-instances-list)
+               (lambda () (list instance)))
+              ((symbol-function 'magnus-memory-lineage)
+               (lambda (parent)
+                 (should (equal parent "parent"))
+                 (list '(:id "parent")))))
+      (let ((check (car (magnus-doctor--memory-lineage-checks))))
+        (should (eq (magnus-doctor-check-severity check) 'ok))
+        (should (string-match-p "1-generation"
+                                (magnus-doctor-check-summary check)))))))
+
+(ert-deftest magnus-doctor-reports-broken-inherited-memory ()
+  (let ((instance
+         (magnus-instance--create
+          :id "child" :name "keen-owl" :directory "/project"
+          :memory-parent-id "missing-parent")))
+    (cl-letf (((symbol-function 'magnus-instances-list)
+               (lambda () (list instance)))
+              ((symbol-function 'magnus-memory-lineage)
+               (lambda (_parent) (error "Missing parent node"))))
+      (let ((check (car (magnus-doctor--memory-lineage-checks))))
+        (should (eq (magnus-doctor-check-severity check) 'error))
+        (should (string-match-p "broken inherited memory"
+                                (magnus-doctor-check-summary check)))
+        (should (string-match-p "Missing parent"
+                                (magnus-doctor-check-detail check)))))))
+
 (ert-deftest magnus-doctor-reports-missing-git-as-an-error ()
   (let ((magnus-claude-executable "claude")
         (magnus-codex-executable "codex"))

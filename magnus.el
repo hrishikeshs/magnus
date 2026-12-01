@@ -50,6 +50,7 @@
 ;;   X   - Create a Codex instance
 ;;   k   - Archive instance
 ;;   K   - Forget archived instance
+;;   M   - Migrate an agent into a fresh provider identity
 ;;   U   - Show or hide archived items
 ;;   v   - Request an independent review
 ;;   g   - Refresh status
@@ -636,6 +637,8 @@ them now; new agents populate once their memory file exists."
             (require 'magnus-review-controller)
             (require 'magnus-review-ui)
             (require 'magnus-forget)
+            (require 'magnus-memory)
+            (require 'magnus-migrate)
             (require 'magnus-status)
             (require 'magnus-transient)
             (magnus--migrate-data-files)

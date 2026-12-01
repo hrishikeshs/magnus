@@ -28,10 +28,10 @@
 
 (declare-function magnus-instances-create "magnus-instances"
                   (directory name &optional provider kind))
-
 (declare-function magnus-status-refresh "magnus-status")
 (declare-function magnus-project-root "magnus")
 (declare-function magnus--agents-index-update "magnus")
+(declare-function magnus-migrate-active-p "magnus-migrate" (instance))
 (declare-function magnus-claude--fresh-session-id "magnus-provider-claude")
 (declare-function vterm-send-key "vterm" (key &optional shift meta ctrl))
 
@@ -56,6 +56,11 @@ Functions are called with the ready `magnus-instance' as their sole argument.")
 
 (defvar magnus-process--transaction-runtime-buffer nil
   "Dynamic one-cell list recording an exact (BUFFER . PROCESS) owner.")
+
+(defcustom magnus-process-staged-launch-delay 1.0
+  "Seconds a private Claude resume must remain live before replacement commit."
+  :type 'number
+  :group 'magnus)
 
 (defvar-local magnus-process--instance-id nil
   "Durable Magnus instance ID owning this interactive Claude terminal.")
@@ -124,10 +129,25 @@ OWNER-BUFFER and OWNER-PROCESS, when non-nil, prevent a delayed callback from
 publishing readiness for a replacement runtime."
   (let* ((current-instance (magnus-process--current-instance instance))
          (buffer (or owner-buffer
-                     (magnus-instance-buffer current-instance))))
+                     (magnus-instance-buffer current-instance)))
+         (process (or owner-process
+                      (and (buffer-live-p buffer)
+                           (get-buffer-process buffer)))))
     (when (magnus-process--runtime-owner-p
-           current-instance buffer owner-process)
-      (run-hook-with-args 'magnus-process-ready-hook current-instance))))
+           current-instance buffer process)
+      (pcase (and (processp process)
+                  (process-get process 'magnus-process-stage-state))
+        ('staged
+         (process-put process 'magnus-process-stage-ready t))
+        ('discarded nil)
+        ('active
+         (unless (process-get process 'magnus-process-stage-ready-published)
+           (process-put process 'magnus-process-stage-ready-published t)
+           (run-hook-with-args
+            'magnus-process-ready-hook current-instance)))
+        (_
+         (run-hook-with-args
+          'magnus-process-ready-hook current-instance))))))
 
 ;;; Process creation
 
@@ -724,13 +744,33 @@ Maps \\`keyboard-quit' to send ESC, since Emacs intercepts the real ESC key."
   (require 'magnus-trace)
   (magnus-trace-open instance))
 
+(defun magnus-process--safe-session-id-p (session-id)
+  "Return non-nil when SESSION-ID is one safe filename component."
+  (and (stringp session-id)
+       (<= 1 (string-bytes session-id) 256)
+       (not (member session-id '("." "..")))
+       (string-match-p "\\`[A-Za-z0-9_.-]+\\'" session-id)))
+
 (defun magnus-process--session-jsonl-path (directory session-id)
-  "Get the JSONL file path for SESSION-ID in DIRECTORY."
+  "Get the contained Claude JSONL path for SESSION-ID in DIRECTORY.
+Reject persisted IDs which could escape the exact project's transcript root."
+  (unless (magnus-process--safe-session-id-p session-id)
+    (user-error "Unsafe Claude session ID: %S" session-id))
   (let* ((project-hash (magnus-process--project-hash directory))
-         (jsonl-file (expand-file-name
-                      (concat "projects/" project-hash "/" session-id ".jsonl")
-                      (expand-file-name ".claude" (getenv "HOME")))))
+         (sessions-directory
+          (expand-file-name
+           (concat "projects/" project-hash "/")
+           (expand-file-name ".claude" (getenv "HOME"))))
+         (jsonl-file
+          (expand-file-name (concat session-id ".jsonl") sessions-directory)))
+    (unless (string= (file-name-directory jsonl-file)
+                     (file-name-as-directory sessions-directory))
+      (user-error "Claude session path escapes its project history: %S"
+                  session-id))
     (when (file-exists-p jsonl-file)
+      (unless (file-in-directory-p jsonl-file sessions-directory)
+        (user-error "Claude session path escapes its physical project history: %S"
+                    session-id))
       jsonl-file)))
 
 (defun magnus-process--setup-sentinel (instance buffer)
@@ -750,10 +790,18 @@ Maps \\`keyboard-quit' to send ESC, since Emacs intercepts the real ESC key."
                   current-instance buffer proc)
              ;; Don't overwrite `purged': archive publishes it intentionally.
              (unless (eq (magnus-instance-status current-instance) 'purged)
-               (magnus-instances-update current-instance :status 'stopped))
-             (when (and (boundp 'magnus-buffer-name)
-                        (get-buffer magnus-buffer-name))
-               (magnus-status-refresh)))))))))
+               (if (memq (process-get proc 'magnus-process-stage-state)
+                         '(staged discarded))
+                   ;; A private successor is not registry state.  Its exact
+                   ;; process may record its own exit, but must not notify
+                   ;; persistence, coordination, or status observers.
+                   (setf (magnus-instance-status current-instance) 'stopped)
+                 (magnus-instances-update current-instance :status 'stopped)))
+             (unless (memq (process-get proc 'magnus-process-stage-state)
+                           '(staged discarded))
+               (when (and (boundp 'magnus-buffer-name)
+                          (get-buffer magnus-buffer-name))
+                 (magnus-status-refresh))))))))))
 
 ;;; Process control
 
@@ -790,10 +838,11 @@ If FORCE is non-nil, forcefully terminate."
            1 nil #'magnus-process--finish-local-stop buffer process))))
     (magnus-instances-update instance :status 'stopped :buffer nil)))
 
-(defun magnus-process-archive (instance)
+(defun magnus-process-archive (instance &optional skip-expertise-index)
   "Archive INSTANCE: stop its process but keep it in the registry.
 The session ID is preserved so the agent can be resurrected later
-  via `magnus-process-resurrect-purged'."
+via `magnus-process-resurrect-purged'.  When SKIP-EXPERTISE-INDEX is non-nil,
+do not queue the ordinary archived-agent indexing job."
   (if (magnus-provider-external-p instance)
       (progn
         (magnus-provider-call instance 'stop)
@@ -823,14 +872,23 @@ The session ID is preserved so the agent can be resurrected later
     ;; Keep coordination ordering identical across local and external providers.
     (magnus-coord-unregister-agent
      (magnus-instance-directory instance) instance))
-  ;; Index expertise tags asynchronously for every provider.
-  (magnus--agents-index-update instance))
+  ;; Index expertise tags asynchronously for every provider.  Migration owns
+  ;; a different terminal lifecycle and must not launch disposable background
+  ;; work for an identity which is about to die.
+  (unless skip-expertise-index
+    (magnus--agents-index-update instance)))
 
-(defun magnus-process-resurrect-purged (instance)
-  "Resurrect purged INSTANCE by transparently resuming its provider session.
-No conversational turn is injected for an archive lifecycle change."
+(defun magnus-process--resurrect-purged (instance migration-owner-p)
+  "Resurrect archived INSTANCE, allowing MIGRATION-OWNER-P when non-nil.
+This shared implementation takes an explicit internal exemption so authority
+cannot leak into a reentrant public lifecycle call."
   (when (magnus-process--headless-p instance)
     (user-error "Headless task '%s' cannot be resurrected interactively"
+                (magnus-instance-name instance)))
+  (when (and (not migration-owner-p)
+             (fboundp 'magnus-migrate-active-p)
+             (magnus-migrate-active-p instance))
+    (user-error "Agent %s is reserved by an active migration"
                 (magnus-instance-name instance)))
   (let* ((session-id (magnus-instance-session-id instance))
          (directory (magnus-instance-directory instance))
@@ -950,6 +1008,11 @@ No conversational turn is injected for an archive lifecycle change."
                 (magnus-instance-name instance)
                 (error-message-string err))))))))
     instance))
+
+(defun magnus-process-resurrect-purged (instance)
+  "Resurrect purged INSTANCE by transparently resuming its provider session.
+No conversational turn is injected for an archive lifecycle change."
+  (magnus-process--resurrect-purged instance nil))
 
 (defun magnus-process-suspend (instance)
   "Suspend the Claude Code process for INSTANCE.
@@ -1187,16 +1250,38 @@ underscores with hyphens."
   (let ((path (magnus-coord--normalized-directory directory)))
     (replace-regexp-in-string "[/ ~_]+" "-" path)))
 
-(defun magnus-process--spawn-with-session (instance session-id)
+(defun magnus-process--await-staged-launch (instance buffer process)
+  "Require exact staged PROCESS to survive its native launch boundary."
+  (let ((deadline (+ (float-time)
+                     (max 0.0 magnus-process-staged-launch-delay))))
+    (while (and (< (float-time) deadline)
+                (magnus-process--runtime-owner-p instance buffer process)
+                (eq (process-get process 'magnus-process-stage-state) 'staged))
+      (accept-process-output
+       process (min 0.05 (max 0.0 (- deadline (float-time))))))
+    (unless (and (magnus-process--runtime-owner-p instance buffer process)
+                 (eq (process-get process 'magnus-process-stage-state) 'staged))
+      (error "Claude exited before its staged resume became viable"))
+    (process-put process 'magnus-process-stage-launch-ready t)))
+
+(cl-defun magnus-process--spawn-with-session
+    (instance session-id &key model effort staged)
   "Transparently resume Claude Code INSTANCE at SESSION-ID.
-Process restart and archive resurrection inject no conversational turn."
+Process restart and archive resurrection inject no conversational turn.
+MODEL and EFFORT are explicit one-launch overrides.  When STAGED is non-nil,
+keep the exact runtime private until `magnus-process-activate-staged-resume'."
   (unless (and (stringp session-id) (not (string-empty-p session-id)))
     (user-error "A Claude session ID is required for transparent resume"))
   (let* ((name (magnus-instance-name instance))
          (directory (magnus-instance-directory instance))
          (buffer-name (format "*claude:%s*" name))
          (default-directory directory)
-         (command (magnus-process--claude-command "--resume" session-id))
+         (command
+          (apply #'magnus-process--claude-command
+                 (append
+                  (when model (list "--model" model))
+                  (when effort (list "--effort" effort))
+                  (list "--resume" session-id))))
          buffer
          owner-process
          ready-timer
@@ -1210,16 +1295,27 @@ Process restart and archive resurrection inject no conversational turn."
           (with-current-buffer buffer
             (setq-local magnus-process--instance-id
                         (magnus-instance-id instance)))
-          (magnus-instances-update instance
-                                   :buffer buffer
-                                   :status 'running)
+          (when staged
+            (process-put owner-process 'magnus-process-stage-state 'staged))
+          (if staged
+              (setf (magnus-instance-buffer instance) buffer
+                    (magnus-instance-status instance) 'running)
+            (magnus-instances-update instance
+                                     :buffer buffer
+                                     :status 'running))
           (magnus-process--setup-sentinel instance buffer)
+          (when staged
+            (magnus-process--await-staged-launch
+             instance buffer owner-process))
           ;; Resuming the existing conversation needs no first turn.  This
           ;; timer only publishes the delayed readiness notification.
           (setq ready-timer
                 (run-with-timer
                  5 nil #'magnus-process--run-ready-hook
                  instance buffer owner-process))
+          (when staged
+            (process-put owner-process
+                         'magnus-process-stage-ready-timer ready-timer))
           (setq spawned t)
           buffer)
       (unless spawned
@@ -1227,6 +1323,125 @@ Process restart and archive resurrection inject no conversational turn."
           (cancel-timer ready-timer))
         (magnus-process--discard-created-runtime
          instance nil (and buffer (cons buffer owner-process)))))))
+
+(defun magnus-process--migration-option-string (value description)
+  "Normalize optional migration VALUE named by DESCRIPTION."
+  (let ((text (cond ((null value) nil)
+                    ((symbolp value) (symbol-name value))
+                    ((stringp value) value)
+                    (t (user-error "Invalid %s: %S" description value)))))
+    (when (and text (string-empty-p (string-trim text)))
+      (user-error "%s cannot be empty" description))
+    text))
+
+(defun magnus-process-staged-resume-p (instance runtime)
+  "Return non-nil when RUNTIME is INSTANCE's exact private resumed terminal."
+  (and (magnus-instance-p instance)
+       (consp runtime)
+       (buffer-live-p (car runtime))
+       (processp (cdr runtime))
+       (process-live-p (cdr runtime))
+       (eq (magnus-instance-buffer instance) (car runtime))
+       (eq (get-buffer-process (car runtime)) (cdr runtime))
+       (eq (process-get (cdr runtime) 'magnus-process-stage-state) 'staged)
+       (process-get (cdr runtime) 'magnus-process-stage-launch-ready)
+       (null (magnus-instances-get (magnus-instance-id instance)))))
+
+(defun magnus-process-stage-resume
+    (instance session-id &optional model effort)
+  "Privately resume INSTANCE at exact SESSION-ID and return its runtime.
+INSTANCE remains outside the registry and cannot publish readiness,
+coordination, presence, or persistence until explicitly activated.  MODEL and
+EFFORT apply only to this promotion launch."
+  (unless (magnus-instance-p instance)
+    (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
+  (unless (and (stringp session-id) (not (string-empty-p session-id)))
+    (user-error "A provider-confirmed session ID is required for promotion"))
+  (when (magnus-instances-get (magnus-instance-id instance))
+    (user-error "Successor %s is already registered"
+                (magnus-instance-name instance)))
+  (when (magnus-instances-name-conflict
+         (magnus-instance-directory instance) (magnus-instance-name instance))
+    (user-error "Successor name %s is already registered"
+                (magnus-instance-name instance)))
+  (setq model (magnus-process--migration-option-string model "provider model")
+        effort (magnus-process--migration-option-string effort "reasoning effort"))
+  (let ((external (magnus-provider-external-p instance))
+        (old-session (magnus-instance-session-id instance))
+        (magnus-process--transaction-runtime-buffer (list nil))
+        runtime committed)
+    (setf (magnus-instance-session-id instance) session-id)
+    (unwind-protect
+        (progn
+          (let ((buffer
+                 (if external
+                     (magnus-provider-call
+                      instance 'stage-resume session-id model effort)
+                   (magnus-process--spawn-with-session
+                    instance session-id :model model :effort effort :staged t))))
+            (setq runtime
+                  (or (car magnus-process--transaction-runtime-buffer)
+                      (and (bufferp buffer)
+                           (cons buffer (get-buffer-process buffer))))))
+          (unless (magnus-process-staged-resume-p instance runtime)
+            (error "Provider `%s' did not expose an exact private runtime for %s"
+                   (magnus-instance-provider instance)
+                   (magnus-instance-name instance)))
+          (setq committed t)
+          runtime)
+      (unless committed
+        (unless runtime
+          (setq runtime (car magnus-process--transaction-runtime-buffer)))
+        (when (consp runtime)
+          (when (processp (cdr runtime))
+            (process-put (cdr runtime) 'magnus-process-stage-state 'discarded))
+          (magnus-process--discard-created-runtime
+           instance external runtime))
+        (setf (magnus-instance-buffer instance) nil
+              (magnus-instance-status instance) 'stopped
+              (magnus-instance-session-id instance) old-session)))))
+
+(defun magnus-process-activate-staged-resume (instance runtime)
+  "Publish readiness for exact committed INSTANCE RUNTIME once."
+  (unless (eq (magnus-instances-get (magnus-instance-id instance)) instance)
+    (error "Successor %s is not the committed registry instance"
+           (magnus-instance-name instance)))
+  (unless (and (consp runtime)
+               (magnus-process--runtime-owner-p
+                instance (car runtime) (cdr runtime))
+               (eq (process-get (cdr runtime) 'magnus-process-stage-state)
+                   'staged))
+    (error "Successor %s lost its staged runtime before activation"
+           (magnus-instance-name instance)))
+  (let ((process (cdr runtime)))
+    ;; `active' exists only while publishing already-earned readiness.  Once
+    ;; adoption returns, the process must be indistinguishable from an
+    ;; ordinary public runtime: provider sentinels and stop paths deliberately
+    ;; treat only a non-nil stage state as private.
+    (unwind-protect
+        (progn
+          (process-put process 'magnus-process-stage-state 'active)
+          (when (process-get process 'magnus-process-stage-ready)
+            (process-put process 'magnus-process-stage-ready nil)
+            (magnus-process--run-ready-hook instance (car runtime) process)))
+      (process-put process 'magnus-process-stage-state nil)))
+  instance)
+
+(defun magnus-process-discard-staged-resume (instance runtime)
+  "Synchronously discard exact private INSTANCE RUNTIME."
+  (when (and (consp runtime) (processp (cdr runtime)))
+    (let ((process (cdr runtime)))
+      (process-put process 'magnus-process-stage-state 'discarded)
+      (when-let ((timer (process-get process
+                                    'magnus-process-stage-ready-timer)))
+        (when (timerp timer) (cancel-timer timer))
+        (process-put process 'magnus-process-stage-ready-timer nil))))
+  (magnus-process--discard-created-runtime
+   instance (magnus-provider-external-p instance) runtime)
+  (unless (magnus-process--runtime-replaced-p instance runtime)
+    (setf (magnus-instance-buffer instance) nil
+          (magnus-instance-status instance) 'stopped))
+  instance)
 
 ;;; Instance interaction
 

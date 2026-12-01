@@ -29,8 +29,13 @@
 (declare-function magnus-dispatch "magnus-transient")
 (declare-function magnus-review-request-dispatch "magnus-transient")
 (declare-function magnus-review-actions "magnus-transient")
+(declare-function magnus-migrate-dispatch "magnus-transient")
 (autoload 'magnus-transient-create-codex "magnus-transient"
   "Create a Codex agent in the selected status row's project." t)
+(autoload 'magnus-migrate-dispatch "magnus-transient"
+  "Migrate the selected agent into a fresh identity." t)
+(declare-function magnus-memory-parent-record "magnus-memory" (instance))
+(declare-function magnus-memory-parent-summary "magnus-memory" (instance))
 (declare-function magnus-review-ui-open "magnus-review-ui")
 (declare-function magnus-review-controller-candidate-round
                   "magnus-review-controller" (review))
@@ -271,6 +276,7 @@ truthful.  CALLBACK is accepted for ElDoc's documentation-function protocol."
                    (format
                     (concat
                      "%s (archived) — "
+                     "\\[magnus-migrate-dispatch] migrate · "
                      "\\[magnus-status-resurrect-purged] resurrect · "
                      "\\[magnus-status-forget-archived] forget permanently · "
                      "\\[magnus-dispatch] all actions")
@@ -279,6 +285,7 @@ truthful.  CALLBACK is accepted for ElDoc's documentation-function protocol."
                   (concat
                    "%s — \\[magnus-status-visit] visit · "
                    "\\[magnus-status-send-message] message · "
+                   "\\[magnus-migrate-dispatch] migrate · "
                    "\\[magnus-review-request-dispatch] request review · "
                    "\\[magnus-status-trace] thinking trace · "
                    "\\[magnus-dispatch] all actions")
@@ -335,6 +342,7 @@ user to its actions instead."
     (define-key map (kbd "<tab>") #'magnus-status-toggle-section)
     (define-key map (kbd "c") #'magnus-status-create)
     (define-key map (kbd "X") #'magnus-transient-create-codex)
+    (define-key map (kbd "M") #'magnus-migrate-dispatch)
     (define-key map (kbd "k") #'magnus-status-archive)
     (define-key map (kbd "K") #'magnus-status-forget-archived)
     (define-key map (kbd "R") #'magnus-status-resurrect-purged)
@@ -823,6 +831,34 @@ ephemeral round and COMPLETED is the latest successful round."
      start (point)
      `(face magnus-status-reviewing help-echo ,help))))
 
+(defun magnus-status--memory-parent-id (instance)
+  "Return INSTANCE's durable memory parent ID, including hot reloads."
+  (condition-case nil
+      (cond
+       ((fboundp 'magnus-instance-effective-memory-parent-id)
+        (magnus-instance-effective-memory-parent-id instance))
+       ((fboundp 'magnus-instance-memory-parent-id)
+        (magnus-instance-memory-parent-id instance)))
+    (args-out-of-range nil)))
+
+(defun magnus-status--memory-parent-label (instance)
+  "Return a compact ancestry label for INSTANCE, or nil for a root agent.
+Historical storage errors remain visible but never prevent status rendering."
+  (when-let ((parent-id (magnus-status--memory-parent-id instance)))
+    (condition-case nil
+        (if-let ((record
+                  (cond
+                   ((fboundp 'magnus-memory-parent-summary)
+                    (magnus-memory-parent-summary instance))
+                   ((fboundp 'magnus-memory-parent-record)
+                    (magnus-memory-parent-record instance)))))
+            (format "← %s [%s]"
+                    (or (plist-get record :name) parent-id)
+                    (or (plist-get record :provider) 'unknown))
+          (format "← %.8s [unavailable]" parent-id))
+      (error
+       (format "← %.8s [unavailable]" parent-id)))))
+
 (defun magnus-status--insert-instance (instance)
   "Insert a line for INSTANCE."
   (let* ((name (magnus-instance-name instance))
@@ -855,6 +891,9 @@ ephemeral round and COMPLETED is the latest successful round."
                           'face 'font-lock-type-face)))
     (insert " ")
     (insert (propertize (format "[%s]" status-str) 'face status-face))
+    (when-let ((lineage (magnus-status--memory-parent-label instance)))
+      (insert " ")
+      (insert (propertize lineage 'face 'magnus-status-instance-dir)))
     (when active-reviews
       (magnus-status--insert-active-review-badge active-reviews))
     (when (magnus-coord-agent-busy-p instance)
@@ -909,6 +948,9 @@ ephemeral round and COMPLETED is the latest successful round."
                 "unknown")))
     (insert "  ")
     (insert (propertize name 'face 'magnus-status-purged))
+    (when-let ((lineage (magnus-status--memory-parent-label instance)))
+      (insert " ")
+      (insert (propertize lineage 'face 'magnus-status-purged)))
     (when session-id
       (insert " ")
       (insert (propertize (format "[%.8s]" session-id)

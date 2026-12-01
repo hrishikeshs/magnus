@@ -73,15 +73,19 @@ deliberately point into a shared directory."
             (write-region contents nil temporary nil 'quiet))
           (set-file-modes temporary #o600)
           (rename-file temporary file t)
-          (setq temporary nil)
-          (set-file-modes file #o600))
+          ;; Rename preserves the private mode set on TEMPORARY.  Keep the
+          ;; durable commit as the final fallible operation so callers can
+          ;; distinguish a failed write from a committed write reliably.
+          (setq temporary nil))
       (when (and temporary (file-exists-p temporary))
         (delete-file temporary)))))
 
 (defun magnus-persistence-save ()
-  "Save current instance state to disk."
-  (let ((state (mapcar #'magnus-instances-serialize
-                       (magnus-instances-list))))
+  "Save current validated instance state to disk."
+  (let* ((instances (magnus-instances-list))
+         (_validated
+          (magnus-persistence--validate-live-ancestry instances))
+         (state (mapcar #'magnus-instances-serialize instances)))
     (magnus-persistence--atomic-write
      magnus-state-file
      (with-temp-buffer
@@ -90,7 +94,10 @@ deliberately point into a shared directory."
                (format-time-string "%Y-%m-%d %H:%M:%S") "\n\n")
        (pp state (current-buffer))
        (buffer-string)))
-    (message "Magnus: saved %d instance(s)" (length state))))
+    ;; Do not perform logging after the atomic rename: even an advised or
+    ;; redefined `message' must not turn a durable commit into an apparent
+    ;; failure for transactional callers.
+    t))
 
 (defun magnus-persistence--timestamp-p (value)
   "Return non-nil when VALUE is nil or a serialized Emacs timestamp."
@@ -149,7 +156,34 @@ deliberately point into a shared directory."
     (unless (magnus-persistence--timestamp-p
              (magnus-instance-purged-at instance))
       (error "Invalid Magnus state record %d: invalid archive timestamp" index))
+    (let ((parent (magnus-instance-effective-memory-parent-id instance)))
+      (unless (or (null parent) (magnus-instances-valid-id-p parent))
+        (error "Invalid Magnus state record %d: invalid memory parent" index))
+      (when (equal parent (magnus-instance-id instance))
+        (error "Invalid Magnus state record %d: self-parented memory" index)))
     instance))
+
+(defun magnus-persistence--validate-live-ancestry (instances)
+  "Enforce one-successor ancestry invariants across live INSTANCES.
+A committed predecessor is an immutable memory node, never another loaded
+instance, and one parent ID can name at most one loaded successor."
+  (let ((by-id (make-hash-table :test #'equal))
+        (claimed-parents (make-hash-table :test #'equal)))
+    (dolist (instance instances)
+      (puthash (magnus-instance-id instance) instance by-id))
+    (dolist (instance instances)
+      (when-let ((parent-id
+                  (magnus-instance-effective-memory-parent-id instance)))
+        (when (gethash parent-id by-id)
+          (error
+           "Invalid Magnus state: memory parent %s is still a loaded agent"
+           parent-id))
+        (when-let ((first-child (gethash parent-id claimed-parents)))
+          (error
+           "Invalid Magnus state: memory parent %s has successors %s and %s"
+           parent-id first-child (magnus-instance-id instance)))
+        (puthash parent-id (magnus-instance-id instance) claimed-parents)))
+    instances))
 
 (defun magnus-persistence--deserialize-state (state)
   "Validate and deserialize all records in STATE without changing the registry."
@@ -158,14 +192,15 @@ deliberately point into a shared directory."
   (let ((seen-ids (make-hash-table :test #'equal))
         (index 0)
         instances)
-    (dolist (record state (nreverse instances))
+    (dolist (record state)
       (let* ((instance (magnus-persistence--deserialize-record
                         record (cl-incf index)))
              (id (magnus-instance-id instance)))
         (when (gethash id seen-ids)
           (error "Invalid Magnus state record %d: duplicate id %s" index id))
         (puthash id t seen-ids)
-        (push instance instances)))))
+        (push instance instances)))
+    (magnus-persistence--validate-live-ancestry (nreverse instances))))
 
 (defun magnus-persistence--read-state ()
   "Read and validate `magnus-state-file' into a temporary instance list."

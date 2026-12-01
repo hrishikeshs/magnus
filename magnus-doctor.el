@@ -20,6 +20,7 @@
 (require 'subr-x)
 (require 'magnus-environment)
 (require 'magnus-instances)
+(require 'magnus-memory)
 
 (declare-function magnus-coord-watched-directories "magnus-coord" ())
 
@@ -27,6 +28,7 @@
 (defvar magnus-review-directory-root)
 (defvar magnus-claude-executable)
 (defvar magnus-codex-executable)
+(defvar magnus-memory-directory)
 
 (cl-defstruct (magnus-doctor-check
                (:constructor magnus-doctor-check--create))
@@ -175,6 +177,31 @@ its parent is the location Magnus needs to create or replace a file in."
             (or directory "<unset>"))))))
    (magnus-instances-list)))
 
+(defun magnus-doctor--memory-lineage-checks ()
+  "Return read-only ancestry diagnostics for migrated agents."
+  (delq
+   nil
+   (mapcar
+    (lambda (instance)
+      (when-let ((parent
+                  (magnus-instance-effective-memory-parent-id instance)))
+        (let ((id (intern
+                   (concat "memory-lineage-"
+                           (magnus-instance-id instance)))))
+          (condition-case err
+              (let ((lineage (magnus-memory-lineage parent)))
+                (magnus-doctor--check
+                 id 'ok
+                 (format "Agent %s has a valid %d-generation memory lineage"
+                         (magnus-instance-name instance) (length lineage))))
+            (error
+             (magnus-doctor--check
+              id 'error
+              (format "Agent %s has broken inherited memory"
+                      (magnus-instance-name instance))
+              (error-message-string err)))))))
+    (magnus-instances-list))))
+
 (defun magnus-doctor--active-project-directories ()
   "Return roots owned by active agents or live watchers."
   (let (directories)
@@ -272,8 +299,16 @@ its parent is the location Magnus needs to create or replace a file in."
                 (stringp magnus-review-directory-root))
            magnus-review-directory-root
          (expand-file-name "~/.magnus/reviews"))
-       "Review storage" t))
+       "Review storage" t)
+      (magnus-doctor--storage-check
+       'memory
+       (if (and (boundp 'magnus-memory-directory)
+                (stringp magnus-memory-directory))
+           magnus-memory-directory
+         (expand-file-name "~/.magnus/memory"))
+       "Inherited-memory storage" t))
      (magnus-doctor--instance-checks)
+     (magnus-doctor--memory-lineage-checks)
      (magnus-doctor--coordination-checks))))
 
 (defun magnus-doctor--severity-face (severity)

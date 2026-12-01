@@ -33,6 +33,9 @@
 (defvar magnus-process--instance-id nil)
 (defvar magnus-process--transaction-runtime-buffer nil)
 
+(declare-function magnus-process--run-ready-hook
+                  "magnus-process" (instance &optional owner-buffer owner-process))
+
 (defcustom magnus-codex-executable "codex"
   "Codex executable or command prefix used for native TUI sessions.
 The value may include established command-line arguments."
@@ -63,8 +66,10 @@ arriving during startup."
 (defconst magnus-codex--session-scan-limit (* 1024 1024)
   "Maximum rollout bytes inspected while identifying a new session.")
 
-(defconst magnus-codex--metadata-scan-limit (* 64 1024)
-  "Maximum rollout bytes inspected while reading session metadata.")
+(defconst magnus-codex--metadata-scan-limit (* 4 1024 1024)
+  "Maximum bytes accepted for one Codex rollout metadata record.
+History export fails closed when the first record exceeds this allocation
+bound; it must never silently omit an unclassified continuation.")
 
 (defvar magnus-codex--session-file-cache (make-hash-table :test #'equal)
   "Codex session-root/session-ID keys to captured root rollout paths.")
@@ -85,6 +90,12 @@ arriving during startup."
 (defun magnus-codex--current-process-p (process instance)
   "Return non-nil when PROCESS is INSTANCE's current live terminal."
   (eq process (magnus-codex--tui-process instance)))
+
+(defun magnus-codex--private-stage-p (process)
+  "Return non-nil when PROCESS is still a private staged allocation."
+  (and (processp process)
+       (memq (process-get process 'magnus-process-stage-state)
+             '(staged discarded))))
 
 (defun magnus-codex--cancel-timer (process property)
   "Cancel PROCESS timer stored under PROPERTY, if any."
@@ -263,6 +274,14 @@ FILES-BEFORE contains rollout files that predate this launch."
   (process-put process 'magnus-codex-capture-timer
                (run-at-time 0.5 0.5 #'magnus-codex--poll-session process)))
 
+(defun magnus-codex--option-string (value)
+  "Return optional Codex CLI VALUE as a string."
+  (cond
+   ((null value) nil)
+   ((symbolp value) (symbol-name value))
+   ((stringp value) value)
+   (t (format "%s" value))))
+
 (defun magnus-codex--instructions (instance)
   "Build Magnus identity and coordination instructions for Codex INSTANCE."
   (concat
@@ -290,13 +309,21 @@ FILES-BEFORE contains rollout files that predate this launch."
    "\n\nInternal Magnus session marker: " marker
    ". Leave this marker in the session history; do not repeat it in replies."))
 
-(defun magnus-codex--tui-command (instance &optional initial-message)
-  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
-  (let ((session-id (magnus-instance-session-id instance)))
+(defun magnus-codex--tui-command
+    (instance &optional initial-message model effort)
+  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE.
+MODEL and EFFORT are explicit one-launch overrides used only while promoting a
+freshly born migration session."
+  (let* ((session-id (magnus-instance-session-id instance))
+         (model (magnus-codex--option-string model))
+         (effort (magnus-codex--option-string effort)))
     (mapconcat
      #'shell-quote-argument
      (append (list "exec") (magnus-codex--command-prefix)
              (when session-id (list "resume"))
+             (when model (list "--model" model))
+             (when effort
+               (list "-c" (format "model_reasoning_effort=%S" effort)))
              (list "-C" (magnus-instance-directory instance))
              (when session-id (list session-id))
              (when initial-message (list initial-message)))
@@ -323,8 +350,11 @@ FILES-BEFORE contains rollout files that predate this launch."
            (when (and (eq buffer (magnus-instance-buffer instance))
                       (or (null current) (eq terminal current)))
              (unless (eq (magnus-instance-status instance) 'purged)
-               (magnus-instances-update instance :status 'stopped))
-             (when (and (boundp 'magnus-buffer-name)
+               (if (magnus-codex--private-stage-p terminal)
+                   (setf (magnus-instance-status instance) 'stopped)
+                 (magnus-instances-update instance :status 'stopped)))
+             (when (and (not (magnus-codex--private-stage-p terminal))
+                        (boundp 'magnus-buffer-name)
                         (get-buffer magnus-buffer-name))
                (magnus-status-refresh)))))))))
 
@@ -352,12 +382,15 @@ Never detach or kill a replacement process that has since claimed BUFFER."
     ;; transition.  `magnus-instances-update' mutates before running hooks, so a
     ;; hook error is diagnostic and must not replace the startup failure.
     (when owned
-      (condition-case err
-          (magnus-instances-update instance :buffer nil :status 'stopped)
-        (error
-         (message "Magnus: Codex startup rollback hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))
+      (if (magnus-codex--private-stage-p process)
+          (setf (magnus-instance-buffer instance) nil
+                (magnus-instance-status instance) 'stopped)
+        (condition-case err
+            (magnus-instances-update instance :buffer nil :status 'stopped)
+          (error
+           (message "Magnus: Codex startup rollback hook failed for %s: %s"
+                    (magnus-instance-name instance)
+                    (error-message-string err))))))
     (when (processp process)
       (ignore-errors (set-process-query-on-exit-flag process nil))
       (when (process-live-p process)
@@ -369,12 +402,53 @@ Never detach or kill a replacement process that has since claimed BUFFER."
                  (or (null attached) (eq attached process))))
       (ignore-errors (kill-buffer buffer)))))
 
-(defun magnus-codex--spawn-tui (instance prompt &optional marker files-before)
+(defun magnus-codex--mark-tui-ready (process instance)
+  "Mark exact PROCESS ready when it still belongs to INSTANCE."
+  (when (magnus-codex--current-process-p process instance)
+    (process-put process 'magnus-codex-ready-timer nil)
+    (process-put process 'magnus-codex-ready t)
+    (pcase (process-get process 'magnus-process-stage-state)
+      ('staged
+       (process-put process 'magnus-process-stage-ready t))
+      ('discarded nil)
+      (_
+       ;; Existing queued input predates durable ready-hook deliveries.  Drain
+       ;; it before releasing later automated work.
+       (process-put process 'magnus-codex-ready-hook-pending t)
+       (magnus-terminal-drain process)
+       (magnus-codex--maybe-run-ready-hook process)))))
+
+(defun magnus-codex--await-staged-launch (process instance)
+  "Wait for staged PROCESS to survive Codex's native launch boundary.
+The staged path starts Codex directly as vterm's command.  Requiring it to
+remain the exact live owner for the configured ready delay catches rejected
+arguments and failed execs before the predecessor can be retired."
+  (let ((deadline (+ (float-time)
+                     (max 0.0 magnus-codex-tui-ready-delay))))
+    (while (and (< (float-time) deadline)
+                (magnus-codex--current-process-p process instance)
+                (eq (process-get process 'magnus-process-stage-state)
+                    'staged))
+      (accept-process-output process
+                             (min 0.05
+                                  (max 0.0 (- deadline (float-time))))))
+    (unless (and (magnus-codex--current-process-p process instance)
+                 (eq (process-get process 'magnus-process-stage-state)
+                     'staged))
+      (error "Codex exited before its staged resume became viable"))
+    (process-put process 'magnus-process-stage-launch-ready t)))
+
+(defun magnus-codex--spawn-tui
+    (instance prompt &optional marker files-before staged model effort)
   "Launch INSTANCE's native TUI with PROMPT.
-When MARKER is non-nil, capture its new session against FILES-BEFORE."
+When MARKER is non-nil, capture its new session against FILES-BEFORE.
+When STAGED is non-nil, INSTANCE remains private: no registry observer, status
+refresh, or ready hook is published until the migration transaction adopts its
+exact process.  MODEL and EFFORT apply to this launch only."
   (let* ((buffer-name (format "*codex:%s*" (magnus-instance-name instance)))
          (default-directory (magnus-instance-directory instance))
-         (command (magnus-codex--tui-command instance prompt))
+         (command (magnus-codex--tui-command
+                   instance prompt model effort))
          ;; Finish pure command construction before allocating a terminal so a
          ;; malformed instance cannot strand a vterm buffer.
          buffer
@@ -385,7 +459,12 @@ When MARKER is non-nil, capture its new session against FILES-BEFORE."
     (unwind-protect
         (progn
           (setq buffer
-                (magnus-terminal-create-buffer buffer-name))
+                (if staged
+                    ;; Migration is transactional: invoke Codex at allocation
+                    ;; time instead of first exposing an idle shell and typing
+                    ;; the resume command through two later timers.
+                    (magnus-terminal-create-command-buffer buffer-name command)
+                  (magnus-terminal-create-buffer buffer-name)))
           (setq process (get-buffer-process buffer))
           ;; Outer lifecycle transactions consume this exact allocation if a
           ;; later step fails after provider startup has returned successfully.
@@ -396,50 +475,55 @@ When MARKER is non-nil, capture its new session against FILES-BEFORE."
           (unless (process-live-p process)
             (user-error "Could not start a vterm for Codex instance `%s'"
                         (magnus-instance-name instance)))
+          ;; Tag this exact allocation before any status mutation or timer can
+          ;; make it visible through ordinary lifecycle observers.
+          (when staged
+            (process-put process 'magnus-process-stage-state 'staged))
           (with-current-buffer buffer
             (setq-local magnus-codex--instance instance)
             ;; Share the provider-neutral durable ownership tag used for exact
             ;; terminal recovery and cleanup.
             (setq-local magnus-process--instance-id
                         (magnus-instance-id instance)))
-          (magnus-instances-update instance :buffer buffer :status 'running)
+          (if staged
+              (setf (magnus-instance-buffer instance) buffer
+                    (magnus-instance-status instance) 'running)
+            (magnus-instances-update instance :buffer buffer :status 'running))
           (magnus-codex--setup-tui-sentinel instance buffer)
           (when marker
             (magnus-codex--watch-for-session
              process instance prompt files-before))
-          ;; Give vterm's login shell one tick before replacing it with Codex.
-          (setq command-timer
-                (run-with-timer
-                 0.1 nil
-                 (lambda ()
-                   (when (magnus-codex--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-string command))))))
-          (setq submit-timer
-                (run-with-timer
-                 0.5 nil
-                 (lambda ()
-                   (when (magnus-codex--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-return))
-                     (process-put
-                      process 'magnus-codex-ready-timer
-                      (run-with-timer
-                       magnus-codex-tui-ready-delay nil
-                       (lambda ()
-                         (when (magnus-codex--current-process-p
-                                process instance)
-                           (process-put process 'magnus-codex-ready-timer nil)
-                           (process-put process 'magnus-codex-ready t)
-                           ;; Existing queued input predates durable ready-hook
-                           ;; deliveries.  Defer the hook until that queue has
-                           ;; actually drained so an automated notice cannot
-                           ;; jump ahead of user input.
-                           (process-put
-                            process 'magnus-codex-ready-hook-pending t)
-                           (magnus-terminal-drain process)
-                           (magnus-codex--maybe-run-ready-hook process)))))))))
-          (when (and (boundp 'magnus-buffer-name)
+          (if staged
+              (progn
+                (process-put
+                 process 'magnus-codex-ready-timer
+                 (run-with-timer magnus-codex-tui-ready-delay nil
+                                 #'magnus-codex--mark-tui-ready
+                                 process instance))
+                (magnus-codex--await-staged-launch process instance))
+            ;; Ordinary interactive starts retain their shell-backed launch so
+            ;; exiting Codex returns the user to the familiar terminal.
+            (setq command-timer
+                  (run-with-timer
+                   0.1 nil
+                   (lambda ()
+                     (when (magnus-codex--current-process-p process instance)
+                       (with-current-buffer buffer
+                         (vterm-send-string command))))))
+            (setq submit-timer
+                  (run-with-timer
+                   0.5 nil
+                   (lambda ()
+                     (when (magnus-codex--current-process-p process instance)
+                       (with-current-buffer buffer
+                         (vterm-send-return))
+                       (process-put
+                        process 'magnus-codex-ready-timer
+                        (run-with-timer magnus-codex-tui-ready-delay nil
+                                        #'magnus-codex--mark-tui-ready
+                                        process instance)))))))
+          (when (and (not staged)
+                     (boundp 'magnus-buffer-name)
                      (get-buffer magnus-buffer-name))
             (magnus-status-refresh))
           (setq started t)
@@ -447,6 +531,48 @@ When MARKER is non-nil, capture its new session against FILES-BEFORE."
       (unless started
         (magnus-codex--rollback-tui-spawn
          instance buffer process command-timer submit-timer)))))
+
+(defun magnus-codex-stage-resume (instance session-id model effort)
+  "Privately resume INSTANCE at exact SESSION-ID for migration promotion.
+MODEL and EFFORT are explicit one-shot overrides.  Return the new TUI buffer;
+the caller owns adoption or synchronous disposal of its exact process."
+  (unless (and (stringp session-id)
+               (string-match-p
+                (concat "\\`[[:xdigit:]]\\{8\\}-[[:xdigit:]]\\{4\\}-"
+                        "[[:xdigit:]]\\{4\\}-[[:xdigit:]]\\{4\\}-"
+                        "[[:xdigit:]]\\{12\\}\\'")
+                session-id))
+    (user-error "A staged Codex resume requires an exact session UUID"))
+  (when (or (magnus-instances-get (magnus-instance-id instance))
+            (magnus-instances-get-by-name (magnus-instance-name instance)))
+    (user-error "Staged Codex successor is already public"))
+  (when (magnus-codex-running-p instance)
+    (user-error "Staged Codex successor already owns a live runtime"))
+  (let* ((prefix (magnus-codex--command-prefix))
+         (program (car prefix)))
+    (unless (or (executable-find program)
+                (and (file-name-absolute-p program)
+                     (file-executable-p program)))
+      (user-error "Cannot find Codex executable: %s" program)))
+  (let ((original-session (magnus-instance-session-id instance))
+        (original-buffer (magnus-instance-buffer instance))
+        (original-status (magnus-instance-status instance))
+        buffer
+        completed)
+    (unwind-protect
+        (progn
+          (setf (magnus-instance-session-id instance) session-id
+                (magnus-instance-buffer instance) nil
+                (magnus-instance-status instance) 'stopped)
+          (setq buffer
+                (magnus-codex--spawn-tui
+                 instance nil nil nil t model effort))
+          (setq completed t)
+          buffer)
+      (unless completed
+        (setf (magnus-instance-session-id instance) original-session
+              (magnus-instance-buffer instance) original-buffer
+              (magnus-instance-status instance) original-status)))))
 
 (defun magnus-codex-start (instance &optional initial-message)
   "Start or resume Codex INSTANCE with optional INITIAL-MESSAGE."
@@ -516,17 +642,25 @@ Return `submitted', `queued', or nil according to
 (defun magnus-codex--maybe-run-ready-hook (process)
   "Run PROCESS's deferred ready hook once earlier input has drained."
   (let ((instance (process-get process 'magnus-codex-instance)))
-    (when (and (process-get process 'magnus-codex-ready-hook-pending)
-               (process-get process 'magnus-codex-ready)
-               (magnus-terminal-delivery-idle-p process)
-               (magnus-codex--current-process-p process instance))
-      (process-put process 'magnus-codex-ready-hook-pending nil)
-      (condition-case err
-          (run-hook-with-args 'magnus-process-ready-hook instance)
-        (error
-         (message "Magnus: process-ready hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))))
+    (pcase (process-get process 'magnus-process-stage-state)
+      ('staged
+       (when (process-get process 'magnus-codex-ready)
+         (process-put process 'magnus-process-stage-ready t)))
+      ('discarded
+       (process-put process 'magnus-codex-ready-hook-pending nil))
+      (_
+       (when (and (process-get process 'magnus-codex-ready-hook-pending)
+                  (process-get process 'magnus-codex-ready)
+                  (magnus-terminal-delivery-idle-p process)
+                  (magnus-codex--current-process-p process instance))
+         (process-put process 'magnus-codex-ready-hook-pending nil)
+         (condition-case err
+             (magnus-process--run-ready-hook
+              instance (process-buffer process) process)
+           (error
+            (message "Magnus: process-ready hook failed for %s: %s"
+                     (magnus-instance-name instance)
+                     (error-message-string err)))))))))
 
 (defun magnus-codex-interrupt (instance)
   "Interrupt Codex INSTANCE through its native TUI."
@@ -541,22 +675,26 @@ Return `submitted', `queued', or nil according to
   "Finish stopping INSTANCE's captured BUFFER and exact PROCESS.
 FORCE selects immediate process killing.  A replacement process which has
 since claimed BUFFER is left running and remains attached to INSTANCE."
-  (when (processp process)
-    (set-process-query-on-exit-flag process nil)
-    (when (process-live-p process)
-      (if force (kill-process process) (delete-process process))))
-  ;; Deleting PROCESS can synchronously run its sentinel and lifecycle hooks.
-  ;; Resolve ownership only afterwards so a same-buffer replacement wins.
-  (when (and (buffer-live-p buffer)
-             (let ((attached (get-buffer-process buffer)))
-               (or (null attached) (eq attached process))))
-    (kill-buffer buffer))
-  (when (and (eq buffer (magnus-instance-buffer instance))
-             (or (not (buffer-live-p buffer))
-                 (let ((attached (get-buffer-process buffer)))
-                   (or (null attached) (eq attached process)))))
-    (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped :buffer nil))))
+  (let ((private-stage (magnus-codex--private-stage-p process)))
+    (when (processp process)
+      (set-process-query-on-exit-flag process nil)
+      (when (process-live-p process)
+        (if force (kill-process process) (delete-process process))))
+    ;; Deleting PROCESS can synchronously run its sentinel and lifecycle hooks.
+    ;; Resolve ownership only afterwards so a same-buffer replacement wins.
+    (when (and (buffer-live-p buffer)
+               (let ((attached (get-buffer-process buffer)))
+                 (or (null attached) (eq attached process))))
+      (kill-buffer buffer))
+    (when (and (eq buffer (magnus-instance-buffer instance))
+               (or (not (buffer-live-p buffer))
+                   (let ((attached (get-buffer-process buffer)))
+                     (or (null attached) (eq attached process)))))
+      (unless (eq (magnus-instance-status instance) 'purged)
+        (if private-stage
+            (setf (magnus-instance-status instance) 'stopped
+                  (magnus-instance-buffer instance) nil)
+          (magnus-instances-update instance :status 'stopped :buffer nil))))))
 
 (defun magnus-codex-stop (instance &optional force)
   "Stop Codex INSTANCE's native TUI.
@@ -569,7 +707,9 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
                (process-get process 'magnus-codex-capture-prompt))
       (magnus-codex--poll-session process))
     (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped))
+      (if (magnus-codex--private-stage-p process)
+          (setf (magnus-instance-status instance) 'stopped)
+        (magnus-instances-update instance :status 'stopped)))
     (if (and (buffer-live-p buffer) (process-live-p process))
         (if force
             (magnus-codex--finish-stop instance buffer process t)
@@ -640,6 +780,212 @@ through their first `session_meta.session_id' record."
             (remhash cache-key magnus-codex--trace-file-cache)
             nil))))))
 
+;;; Portable conversation history
+
+(defun magnus-codex--history-metadata-record (file)
+  "Return FILE's strict complete first rollout record.
+Signal when FILE is unsafe, malformed, or its first JSONL record exceeds the
+bounded metadata allocation.  An unclassified rollout could be a continuation
+of the session being exported, so callers must not silently skip it."
+  (when (file-symlink-p file)
+    (user-error "Refusing symlinked Codex rollout: %s" file))
+  (unless (and (file-regular-p file) (file-readable-p file))
+    (user-error "Unreadable Codex rollout could hide session history: %s" file))
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (end (min size (1+ magnus-codex--metadata-scan-limit))))
+    (with-temp-buffer
+      (let ((coding-system-for-read 'utf-8-unix))
+        (insert-file-contents file nil 0 end))
+      (goto-char (point-min))
+      (let ((newline (search-forward "\n" nil t)))
+        (when (and (null newline)
+                   (> size magnus-codex--metadata-scan-limit))
+          (user-error
+           "Codex rollout metadata exceeds %d-byte safety limit: %s"
+           magnus-codex--metadata-scan-limit file))
+        (let ((line (buffer-substring-no-properties
+                     (point-min) (if newline (1- newline) (point-max)))))
+          (when (string-empty-p line)
+            (user-error "Codex rollout has no metadata record: %s" file))
+          (condition-case err
+              (json-parse-string line :object-type 'alist :array-type 'list
+                                 :null-object nil :false-object nil)
+            (error
+             (user-error "Malformed Codex rollout metadata %s: %s"
+                         file (error-message-string err)))))))))
+
+(defun magnus-codex--history-file-info (file)
+  "Return sortable top-level session metadata for Codex rollout FILE.
+Signal rather than silently dropping an unclassifiable continuation."
+  (let* ((metadata (magnus-codex--history-metadata-record file))
+         (payload (and (equal (alist-get 'type metadata) "session_meta")
+                       (alist-get 'payload metadata))))
+    (unless (and (consp payload)
+                 (stringp (alist-get 'session_id payload))
+                 (not (string-empty-p (alist-get 'session_id payload))))
+      (user-error "Codex rollout lacks session_meta payload: %s" file))
+    (let* ((modified (magnus-codex--file-modification-time file))
+           (timestamp (let ((value (or (alist-get 'timestamp metadata)
+                                       (alist-get 'timestamp payload))))
+                        (and (stringp value) value)))
+           (sort-time
+            (if timestamp
+                (condition-case _err
+                    (date-to-time timestamp)
+                  (error modified))
+              modified)))
+      (list :file file
+            :session-id (alist-get 'session_id payload)
+            :parent-thread-id (alist-get 'parent_thread_id payload)
+            :timestamp timestamp
+            :sort-time sort-time
+            :modified modified))))
+
+(defun magnus-codex--history-info-before-p (first second)
+  "Return non-nil when rollout info FIRST chronologically precedes SECOND."
+  (let ((first-time (plist-get first :sort-time))
+        (second-time (plist-get second :sort-time)))
+    (cond
+     ((time-less-p first-time second-time) t)
+     ((time-less-p second-time first-time) nil)
+     (t
+      (string< (plist-get first :file) (plist-get second :file))))))
+
+(defun magnus-codex-history-files (instance)
+  "Return every top-level rollout for INSTANCE's stable session, oldest first.
+Codex creates a new rollout file for a resumed TUI while retaining the stable
+session ID in its first metadata record.  Scan the complete session root so an
+old root plus newer continuations are all exported.  Subagent rollouts are
+excluded even when they mention the same session."
+  (let ((session-id (magnus-instance-session-id instance))
+        (root (magnus-codex--session-root)))
+    (unless (and (stringp session-id) (not (string-empty-p session-id)))
+      (user-error "Codex instance `%s' has no captured session history"
+                  (magnus-instance-name instance)))
+    (unless (file-directory-p root)
+      (user-error "Codex history root is unavailable: %s" root))
+    (let (matching)
+      (dolist (file (directory-files-recursively
+                     root "rollout-.*\\.jsonl\\'"))
+        (let ((info (magnus-codex--history-file-info file)))
+          (when (and (equal (plist-get info :session-id) session-id)
+                     (null (plist-get info :parent-thread-id)))
+            (push info matching))))
+      (unless matching
+        (user-error "Codex history for `%s' is unavailable"
+                    (magnus-instance-name instance)))
+      (mapcar (lambda (info) (plist-get info :file))
+              (sort matching #'magnus-codex--history-info-before-p)))))
+
+(defun magnus-codex-birth-history-files (instance)
+  "Return exact root rollout files for INSTANCE's fresh birth session.
+Fresh Codex root rollout filenames contain the stable UUID.  Restricting the
+bounded publication poll to those names avoids repeatedly traversing and
+parsing every historical continuation under CODEX_HOME."
+  (let ((session-id (magnus-instance-session-id instance))
+        (root (magnus-codex--session-root)))
+    (unless (and (stringp session-id) (not (string-empty-p session-id)))
+      (user-error "Codex birth session ID is unavailable"))
+    (unless (file-directory-p root)
+      (user-error "Codex history root is unavailable: %s" root))
+    (let ((pattern (concat "-" (regexp-quote session-id) "\\.jsonl\\'"))
+          matching)
+      (dolist (file (directory-files-recursively root pattern))
+        (let ((info (magnus-codex--history-file-info file)))
+          (unless (and (equal (plist-get info :session-id) session-id)
+                       (null (plist-get info :parent-thread-id)))
+            (user-error "Codex birth rollout is not exact session %s: %s"
+                        session-id file))
+          (push info matching)))
+      (unless matching
+        (user-error "Codex birth history for `%s' is not yet available"
+                    (magnus-instance-name instance)))
+      (mapcar (lambda (info) (plist-get info :file))
+              (sort matching #'magnus-codex--history-info-before-p)))))
+
+(defun magnus-codex-history-entry (_instance entry)
+  "Normalize one top-level visible Codex history ENTRY."
+  (when (equal (alist-get 'type entry) "response_item")
+    (let* ((payload (alist-get 'payload entry))
+           (item-type (and (listp payload) (alist-get 'type payload)))
+           (content (and (listp payload) (alist-get 'content payload))))
+      ;; Codex mirrors user text into event_msg, but image/file inputs exist
+      ;; only in the response_item.  Refuse rather than produce a deceptively
+      ;; complete text-only migration.
+      (when (and (equal item-type "message")
+                 (or (vectorp content) (listp content))
+                 (seq-some
+                  (lambda (block)
+                    (and (listp block)
+                         (member (alist-get 'type block)
+                                 '("input_image" "input_file" "image" "file"
+                                   "output_image"))))
+                  content))
+        (user-error
+         "Codex conversation contains an unsupported image or file attachment"))))
+  (when (equal (alist-get 'type entry) "event_msg")
+    (let* ((payload (alist-get 'payload entry))
+           (event-type (and (listp payload) (alist-get 'type payload)))
+           (text (and (listp payload) (alist-get 'message payload)))
+           (role (pcase event-type
+                   ("user_message" 'user)
+                   ("agent_message" 'assistant))))
+      (when (and role (stringp text) (not (string-empty-p text)))
+        (list :role role
+              :text text
+              :timestamp (let ((timestamp (alist-get 'timestamp entry)))
+                           (and (stringp timestamp) timestamp)))))))
+
+(defun magnus-codex--receipt-text-p (text receipt)
+  "Return non-nil when TEXT is the exact structured RECEIPT object."
+  (condition-case _err
+      (let ((object (json-parse-string text :object-type 'alist
+                                       :array-type 'list
+                                       :null-object nil :false-object nil)))
+        (and (= (length object) 1)
+             (equal (alist-get 'receipt object) receipt)))
+    (error :invalid)))
+
+(defun magnus-codex-birth-evidence-p (instance prompt receipt)
+  "Return non-nil when INSTANCE records RECEIPT in exact first PROMPT turn.
+Only newline-terminated native records count as durable evidence."
+  (let ((files (magnus-codex-birth-history-files instance))
+        first-user-seen turn-open invalid receipt-seen)
+    (dolist (file files)
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix))
+          (insert-file-contents file))
+        (goto-char (point-min))
+        (while (and (not (eobp)) (not invalid) (not receipt-seen))
+          (let ((line-end (line-end-position)))
+            (if (= line-end (point-max))
+                (goto-char (point-max))
+              (let* ((line (buffer-substring-no-properties (point) line-end))
+                     (entry
+                      (condition-case err
+                          (json-parse-string line :object-type 'alist
+                                             :array-type 'list
+                                             :null-object nil :false-object nil)
+                        (error
+                         (user-error "Malformed Codex birth history %s: %s"
+                                     file (error-message-string err)))))
+                     (event (magnus-codex-history-entry instance entry))
+                     (role (plist-get event :role)))
+                (cond
+                 ((eq role 'user)
+                  (if first-user-seen
+                      (setq invalid t turn-open nil)
+                    (setq first-user-seen t
+                          turn-open (equal (plist-get event :text) prompt)
+                          invalid (not turn-open))))
+                 ((and turn-open (eq role 'assistant)
+                       (eq (magnus-codex--receipt-text-p
+                            (plist-get event :text) receipt)
+                           t))
+                  (setq receipt-seen t)))
+                (forward-line 1)))))))
+    (and turn-open receipt-seen)))
+
 (defun magnus-codex--canonical-trace-entry (role timestamp text)
   "Build a shared trace entry for ROLE, TIMESTAMP, and TEXT."
   (if (eq role 'user)
@@ -650,30 +996,20 @@ through their first `session_meta.session_id' record."
       (timestamp . ,timestamp)
       (message . ((content . [((type . "text") (text . ,text))]))))))
 
-(defun magnus-codex-trace-entry (_instance entry)
+(defun magnus-codex-trace-entry (instance entry)
   "Normalize one visible Codex rollout ENTRY for the shared trace viewer.
 Codex `response_item' records are deliberately ignored: assistant output is
 duplicated in `event_msg' records, and raw reasoning content is encrypted."
   (when (equal (alist-get 'type entry) "event_msg")
-    (let* ((payload (alist-get 'payload entry))
-           (event-type (alist-get 'type payload))
-           (text (alist-get 'message payload))
-           (timestamp (alist-get 'timestamp entry)))
-      (when (and (stringp text) (not (string-empty-p text)))
-        (pcase event-type
-          ("user_message"
-           (magnus-codex--canonical-trace-entry 'user timestamp text))
-          ("agent_message"
-           (magnus-codex--canonical-trace-entry
-            'assistant timestamp text)))))))
+    (when-let ((event (magnus-codex-history-entry instance entry)))
+      (magnus-codex--canonical-trace-entry
+       (plist-get event :role)
+       (plist-get event :timestamp)
+       (plist-get event :text)))))
 
 (defun magnus-codex--headless-option-string (value)
   "Return optional Codex CLI VALUE as a string."
-  (cond
-   ((null value) nil)
-   ((symbolp value) (symbol-name value))
-   ((stringp value) value)
-   (t (format "%s" value))))
+  (magnus-codex--option-string value))
 
 (defun magnus-codex--headless-environment ()
   "Return an isolated environment for a nested Codex headless process."
@@ -755,10 +1091,64 @@ the turn completes, so each process needs an independent last-message cell."
      :session-id session-id
      :name (and name (format "magnus-codex-review-%s" name)))))
 
+(defun magnus-codex-headless-migration-birth-spec (request)
+  "Return a restricted fresh-session birth specification for REQUEST.
+The persisted session runs outside the instance registry.  It can read the
+private lineage through the read-only sandbox, but cannot inherit configured
+apps, plugins, hooks, MCP servers, exec rules, or approval escalation."
+  (let* ((schema-file (plist-get request :schema-file))
+         (evidence-directory (plist-get request :evidence-directory))
+         (prompt (plist-get request :prompt))
+         (model (magnus-codex--headless-option-string
+                 (plist-get request :model)))
+         (effort (magnus-codex--headless-option-string
+                  (plist-get request :effort)))
+         (name (magnus-codex--headless-option-string
+                (plist-get request :name))))
+    (when (plist-get request :session-id)
+      (user-error "A Codex migration birth cannot resume a session"))
+    (unless (and (stringp schema-file) (file-readable-p schema-file))
+      (user-error "Codex migration birth requires a JSON schema file"))
+    (unless (and (stringp evidence-directory)
+                 (file-directory-p evidence-directory))
+      (user-error "Codex migration birth requires a readable lineage directory"))
+    (list
+     :command
+     (append
+      (magnus-codex--command-prefix)
+      (list "exec"
+            "--json"
+            "--color" "never"
+            "--sandbox" "read-only"
+            "--ignore-user-config"
+            "--ignore-rules"
+            "--disable" "apps"
+            "--disable" "plugins"
+            "--disable" "hooks"
+            "--config" "approval_policy=\"never\""
+            "--config" "mcp_servers={}"
+            "--skip-git-repo-check"
+            ;; Use the private lineage directory as the birth workspace.  This
+            ;; avoids loading project-local instructions and does not require
+            ;; --add-dir, which Codex documents as a *writable* grant.
+            "--cd" (expand-file-name evidence-directory)
+            "--output-schema" schema-file)
+      (when model (list "--model" model))
+      (when effort
+        (list "--config"
+              (format "model_reasoning_effort=%S" effort)))
+      (list prompt))
+     :environment (magnus-codex--headless-environment)
+     :decoder (magnus-codex--make-headless-review-decoder)
+     :success-requires '(terminal structured-result session)
+     :name (and name (format "magnus-codex-migration-birth-%s" name)))))
+
 (defun magnus-codex-headless-spec (request)
   "Return a Codex headless launch specification for REQUEST's purpose."
   (pcase (plist-get request :purpose)
     ('review (magnus-codex-headless-review-spec request))
+    ('migration-birth
+     (magnus-codex-headless-migration-birth-spec request))
     ('agent (user-error "Codex does not support headless agent work"))
     (purpose (user-error "Codex does not support headless purpose `%s'"
                          purpose))))
@@ -827,6 +1217,7 @@ turn by the process-local decoder returned by
  'codex
  '((start . magnus-codex-start)
    (resume . magnus-codex-start)
+   (stage-resume . magnus-codex-stage-resume)
    (send . magnus-codex-send)
    (try-send . magnus-codex-try-send)
    (interrupt . magnus-codex-interrupt)
@@ -835,6 +1226,10 @@ turn by the process-local decoder returned by
    (switch-to . magnus-codex-switch-to)
    (trace-file . magnus-codex-trace-file)
    (trace-entry . magnus-codex-trace-entry)
+   (history-files . magnus-codex-history-files)
+   (birth-history-files . magnus-codex-birth-history-files)
+   (birth-evidence-p . magnus-codex-birth-evidence-p)
+   (history-entry . magnus-codex-history-entry)
    (headless-spec . magnus-codex-headless-spec)))
 
 (provide 'magnus-provider-codex)

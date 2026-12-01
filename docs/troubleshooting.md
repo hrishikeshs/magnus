@@ -95,6 +95,18 @@ projects.
 Stopped agents do not receive terminal input. Undelivered coordination nudges
 are recorded in the project journal rather than signaled as timer errors.
 
+## Migration says another Emacs owns the agent
+
+Use only one active Emacs process to manage a given `~/.magnus/state.el`.
+Migration uses Emacs's native file lock to catch accidental duplicate
+commands, but the ordinary instance registry is not a multi-writer database.
+
+If the writer crashed, Emacs recognizes and reclaims its stale native lock. If
+Magnus instead reports published migration memory for that agent, do not delete
+it casually: the predecessor may already have a successor in another saved
+state, and the immutable segment is deliberately blocking a stale process from
+resurrecting it.
+
 ## Magnus state has broader permissions than expected
 
 Doctor warns when the instance-state file or review-storage directories are

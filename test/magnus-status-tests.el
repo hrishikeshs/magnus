@@ -91,6 +91,10 @@ ARGUMENTS are passed to `magnus-review--create'."
     (should (eq (key-binding (kbd "X"))
                 'magnus-transient-create-codex))))
 
+(ert-deftest magnus-status-migration-is-directly-bound ()
+  (should (eq (lookup-key magnus-status-mode-map (kbd "M"))
+              'magnus-migrate-dispatch)))
+
 (ert-deftest magnus-status-archive-cleanup-is-directly-discoverable ()
   (should (eq (lookup-key magnus-status-mode-map (kbd "K"))
               'magnus-status-forget-archived))
@@ -463,13 +467,14 @@ ARGUMENTS are passed to `magnus-review--create'."
         (should
          (equal
           (substring-no-properties (magnus-status--context-hint nil))
-          (concat "quick-wren — RET visit · m message · v request review · "
+          (concat "quick-wren — RET visit · m message · M migrate · "
+                  "v request review · "
                   "t thinking trace · ? all actions")))
         (forward-line 1)
         (should
          (equal
           (substring-no-properties (magnus-status--context-hint nil))
-          (concat "wise-deer (archived) — R resurrect · "
+          (concat "wise-deer (archived) — M migrate · R resurrect · "
                   "K forget permanently · ? all actions")))
         (forward-line 1)
         (should
@@ -477,6 +482,27 @@ ARGUMENTS are passed to `magnus-review--create'."
           (substring-no-properties (magnus-status--context-hint nil))
           (concat "Magnus — n/p navigate · c create Claude · "
                   "X create Codex · ? all actions")))))))
+
+(ert-deftest magnus-status-renders-linear-memory-ancestry-defensively ()
+  (let ((child
+         (magnus-instance--create
+          :id "child" :name "keen-owl" :directory "/tmp/project"
+          :provider 'codex :status 'running :created-at (current-time)
+          :memory-parent-id "parent-agent")))
+    (cl-letf (((symbol-function 'magnus-memory-parent-summary)
+               (lambda (_instance)
+                 '(:id "parent-agent" :name "swift-wolf"
+                   :provider claude))))
+      (should
+       (string-match-p
+        (regexp-quote "← swift-wolf [claude]")
+        (car (magnus-test-status--render-instance child nil)))))
+    (cl-letf (((symbol-function 'magnus-memory-parent-summary)
+               (lambda (_instance) (error "missing node"))))
+      (should
+       (string-match-p
+        (regexp-quote "← parent-a [unavailable]")
+        (car (magnus-test-status--render-instance child nil)))))))
 
 (ert-deftest magnus-status-folded-sections-omit-and-refresh-their-bodies ()
   (let* ((review

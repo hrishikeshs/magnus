@@ -38,16 +38,77 @@
 (declare-function magnus-status--selection-error "magnus-status"
                   (target action))
 (declare-function magnus-review-ui-open "magnus-review-ui")
+(declare-function magnus-migrate "magnus-migrate"
+                  (source &rest options))
 
 ;; Source checkouts do not have package-generated autoloads.  Keep Doctor lazy
 ;; while ensuring Transient can validate the suffix before its first use.
 (autoload 'magnus-doctor "magnus-doctor"
   "Open a read-only report of Magnus installation and runtime health." t)
+(autoload 'magnus-migrate "magnus-migrate"
+  "Replace an agent with a fresh identity carrying its memories." t)
 
 (defvar magnus--creation-task)
 
 (defvar magnus-transient--review-request-context nil
   "Cached task-scoped context for the visible review request transient.")
+
+(defvar magnus-transient--migration-context nil
+  "Exact source identity captured for the visible migration transient.")
+
+(defun magnus-transient--migration-source ()
+  "Return the exact live source captured for migration.
+Reject a stale transient instead of migrating a replacement identity."
+  (let* ((expected (plist-get magnus-transient--migration-context :instance))
+         (id (plist-get magnus-transient--migration-context :id))
+         (current (and id (magnus-instances-get id))))
+    (unless (and expected (eq expected current))
+      (user-error "The selected migration source changed; close the menu and select it again"))
+    current))
+
+(defun magnus-transient--migration-default-provider (&optional instance)
+  "Return the default destination provider for INSTANCE."
+  (pcase (magnus-instance-provider
+          (or instance (magnus-transient--migration-source)))
+    ('claude 'codex)
+    ('codex 'claude)
+    (provider
+     (user-error "Migration does not yet support source provider `%s'"
+                 provider))))
+
+(defun magnus-transient--migration-heading ()
+  "Describe the immutable source selected for migration."
+  (let* ((source (magnus-transient--migration-source))
+         (provider (or (magnus-instance-provider source) 'claude)))
+    (format "Replace %s [%s] with a newly named agent"
+            (magnus-instance-name source) provider)))
+
+(defun magnus-transient--migration-options-heading ()
+  "Describe migration defaults for the selected source."
+  (format "Destination (default: %s provider, provider-default model and effort)"
+          (magnus-transient--migration-default-provider)))
+
+(defun magnus-transient--migration-action-description ()
+  "Describe the migration action and its terminal predecessor lifecycle."
+  "Migrate memories and permanently retire predecessor")
+
+;;;###autoload
+(defun magnus-migrate-dispatch ()
+  "Open migration options for the exact agent selected at point."
+  (interactive)
+  (let ((instance
+         (or (magnus-status--get-instance-at-point)
+             (magnus-status--selection-error
+              "an agent row" "migrate it into a new identity"))))
+    (unless (memq (or (magnus-instance-provider instance) 'claude)
+                  '(claude codex))
+      (user-error "Migration currently supports Claude Code and Codex sources"))
+    (setq magnus-transient--migration-context
+          (list :instance instance
+                :id (magnus-instance-id instance)
+                :name (magnus-instance-name instance)
+                :provider (or (magnus-instance-provider instance) 'claude)))
+    (transient-setup #'magnus-migrate-menu)))
 
 (defun magnus-transient--main-review-description ()
   "Describe the review request action for the current status row."
@@ -143,6 +204,7 @@ review actions."
    (1 "c" "Create Claude agent" magnus-status-create)
    (1 "X" "Create Codex agent" magnus-transient-create-codex)
    (1 "h" "Create headless Claude task" magnus-transient-create-headless)
+   (1 "M" "Migrate selected agent" magnus-migrate-dispatch)
    (1 "k" "Archive instance" magnus-status-archive)
    (1 "K" "Forget archived instance" magnus-status-forget-archived)
    (1 "!" "Forget all archived instances" magnus-status-forget-all-archived)
@@ -191,6 +253,52 @@ review actions."
    ("d" "Choose directory" magnus-transient-create-choose-dir)
    ("p" "In project root" magnus-transient-create-project-root)
    ("h" "Headless (fire-and-forget)" magnus-transient-create-headless)])
+
+;;; Provider migration
+
+(transient-define-prefix magnus-migrate-menu ()
+  "Replace one agent with a fresh identity carrying its memory lineage."
+  [1 :description magnus-transient--migration-heading
+   (1 "RET" magnus-transient-migrate
+    :description magnus-transient--migration-action-description)]
+  [1 :description magnus-transient--migration-options-heading
+   (1 "p" "Provider" "--provider=" :choices ("claude" "codex"))
+   (1 "m" "Model" "--model=")
+   (1 "e" "Effort" "--effort="
+    :choices ("low" "medium" "high" "xhigh" "max"))])
+
+(defun magnus-transient-migrate ()
+  "Run the migration described by `magnus-migrate-menu'."
+  (interactive)
+  (let* ((source (magnus-transient--migration-source))
+         (arguments (transient-args 'magnus-migrate-menu))
+         (provider-name (transient-arg-value "--provider=" arguments))
+         (model (transient-arg-value "--model=" arguments))
+         (effort-name (transient-arg-value "--effort=" arguments))
+         (provider (if provider-name
+                       (intern provider-name)
+                     (magnus-transient--migration-default-provider source)))
+         (effort (and effort-name (intern effort-name)))
+         (name (magnus-instance-name source)))
+    (if (yes-or-no-p
+         (format
+          (concat "Migrate %s into a fresh %s agent%s? "
+                  "%s will be permanently retired and cannot be resumed. ")
+          name provider
+          (if (and model (not (string-empty-p model)))
+              (format " using %s" model)
+            "")
+          name))
+        (progn
+          (magnus-migrate
+           source
+           :provider provider
+           :model (and model (not (string-empty-p model)) model)
+           :effort effort)
+          (setq magnus-transient--migration-context nil)
+          (magnus-status-refresh))
+      (setq magnus-transient--migration-context nil)
+      (message "Migration cancelled"))))
 
 ;;; Durable reviews
 
@@ -489,6 +597,7 @@ or the best status-buffer project directory."
   [1 "Instance"
    :description magnus-transient--instance-description
    (1 "RET" "Visit" magnus-status-visit)
+   (1 "M" "Migrate into a new agent" magnus-migrate-dispatch)
    (1 "k" "Archive" magnus-status-archive)
    (1 "K" "Forget archived" magnus-status-forget-archived)
    (1 "R" "Resurrect" magnus-status-resurrect-purged)

@@ -90,5 +90,52 @@ provider does not implement OPERATION."
                     (gethash provider magnus-provider--registry))
          t)))
 
+;;; Portable conversation history
+
+(defun magnus-provider-history-files (instance)
+  "Return INSTANCE's exact provider history files in chronological order.
+Each returned file belongs to INSTANCE's captured provider session; providers
+must never guess from another session in the same project.  Claude Code's
+interactive transport predates instance dispatch, so its additive adapter is
+loaded through symbol dispatch.  Other providers use their ordinary instance
+operation registry."
+  (let ((provider (or (magnus-instance-provider instance) 'claude)))
+    (if (eq provider 'claude)
+        (magnus-provider-call-symbol provider 'history-files instance)
+      (magnus-provider-call instance 'history-files))))
+
+(defun magnus-provider-birth-history-files (instance)
+  "Return exact native files for INSTANCE's fresh migration-birth session.
+Unlike full conversation export, this operation may use provider-specific
+session indexes or filenames so a bounded birth poll does not rescan every
+historical continuation.  Providers must still bind every returned file to
+INSTANCE's exact durable session ID."
+  (let ((provider (or (magnus-instance-provider instance) 'claude)))
+    (if (eq provider 'claude)
+        (magnus-provider-call-symbol provider 'birth-history-files instance)
+      (magnus-provider-call instance 'birth-history-files))))
+
+(defun magnus-provider-birth-evidence-p (instance prompt receipt)
+  "Return non-nil when INSTANCE durably records exact birth PROMPT and RECEIPT.
+Providers inspect their native complete-record representation so schema output
+need not be duplicated as ordinary visible assistant prose."
+  (let ((provider (or (magnus-instance-provider instance) 'claude)))
+    (if (eq provider 'claude)
+        (magnus-provider-call-symbol
+         provider 'birth-evidence-p instance prompt receipt)
+      (magnus-provider-call instance 'birth-evidence-p prompt receipt))))
+
+(defun magnus-provider-history-entry (instance entry)
+  "Normalize one raw provider history ENTRY for INSTANCE.
+Return a canonical plist with :role, :text, and :timestamp, or nil
+when ENTRY is not top-level visible dialogue.  Native hidden reasoning, tool
+protocol records, sidechains, accounting, and transport metadata are excluded.
+Ordinary text remains byte-for-byte unchanged, including visible marker
+journals such as [thinking] and [response]."
+  (let ((provider (or (magnus-instance-provider instance) 'claude)))
+    (if (eq provider 'claude)
+        (magnus-provider-call-symbol provider 'history-entry instance entry)
+      (magnus-provider-call instance 'history-entry entry))))
+
 (provide 'magnus-provider)
 ;;; magnus-provider.el ends here

@@ -91,6 +91,23 @@ archived collaborator can return with its conversation intact. Forgetting an
 archived agent removes it from the working set while retaining its memory and
 session metadata under `~/.magnus/forgotten-agents/` for historical recovery.
 
+### Cross-provider memory migration
+
+Press `M` on an agent to replace it with a newly named agent backed by another
+provider or model. Magnus currently supports migration between Claude Code and
+Codex. It freezes the predecessor's visible text conversation, creates a fresh
+identity, and gives the successor one immutable memory-parent pointer. The
+predecessor is permanently retired rather than left as a second resumable copy.
+
+Repeated migrations form a linear ancestry such as
+`calm-hare → keen-owl → swift-wolf`. Canonical conversation segments are stored
+once; Magnus derives a private, per-successor readable lineage file rather than
+injecting ancestors into the provider's native session history. The successor
+inherits evidence, commitments, and unfinished work, while remaining free to
+develop its own judgment, voice, and personality. Provider-private reasoning,
+encrypted state, and attachments are not silently discarded: migration
+refuses a conversation containing visible image or file content it cannot port.
+
 ### Agent Coordination
 
 Agents communicate through a shared `.magnus-coord.md` file:
@@ -211,6 +228,10 @@ installation, provider setup, upgrades, and `M-x magnus-doctor`.
 5. Use `RET` to visit an agent, `m` to steer it, and `a` to handle the next
    agent that needs attention.
 
+To move a conversation to another provider, put point on the agent and press
+`M`. Choose the destination provider and optional model or effort, then confirm
+the permanent predecessor retirement.
+
 Press `?` in `*magnus*` for the complete dispatcher. The minibuffer shows
 contextual actions as point moves. In an agent terminal, `C-g` sends Escape to
 the provider TUI because Emacs normally reserves `ESC` as a Meta prefix.
@@ -225,6 +246,7 @@ The main interactive entry points are:
 | `M-x magnus-create-instance` | Create a Claude Code agent |
 | `M-x magnus-create-codex` | Create a Codex agent |
 | `M-x magnus-create-headless` | Run a one-off headless Claude task |
+| `M-x magnus-migrate-dispatch` | Migrate the selected agent's memories into a fresh identity |
 | `M-x magnus-context` | Open the current project's shared context |
 | `M-x magnus-doctor` | Check dependencies, storage, and runtime health |
 | `M-x magnus-upgrade` | Reinstall Magnus with a guarded agent shutdown |

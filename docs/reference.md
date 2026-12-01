@@ -13,6 +13,7 @@ These commands are bound directly in `*magnus*`:
 | `TAB` | Fold Reviews, Coordination, or Archived agents at point |
 | `c` | Create a Claude Code agent |
 | `X` | Create a Codex agent |
+| `M` | Migrate the selected agent's memories into a fresh identity |
 | `v` | Request a review, or show actions for the review at point |
 | `V` | Show actions for the review at point |
 | `k` | Archive an agent |
@@ -61,6 +62,19 @@ metadata, and first-person memory at `.claude/agents/NAME/memory.md`.
 Archive stops the current process but preserves the identity. Resurrection
 returns to the provider session when possible. Agent names are immutable after
 creation; create a new agent when you want a new identity.
+
+Migration is deliberately different from archive and resurrection. `M` opens a
+Transient that selects the destination provider plus an optional model and
+effort. Version 0.2 supports Claude Code and Codex as migration endpoints; other
+provider adapters continue to work normally but cannot be selected for this
+lifecycle yet. A successful migration creates a new name, UUID, and provider
+session, then permanently retires the predecessor. The successor has exactly
+one immutable `memory-parent`; there is no merge, fork, reparent, or second live
+copy. A failed export or destination startup leaves the predecessor in charge.
+
+Status rows show ancestry as `← predecessor [provider]`. The complete lineage
+remains available from Magnus's private memory store even after the predecessor
+leaves the ordinary instance registry.
 
 Forget is deliberately separate from archive. It removes Magnus's live
 registry and resumable-session ownership, moves the complete project-local
@@ -150,6 +164,7 @@ Magnus keeps user state under `~/.magnus/` by default:
 | `~/.magnus/url-cache/` | Fetched context URLs |
 | `~/.magnus/agents-index.el` | Dormant-agent expertise index |
 | `~/.magnus/attention.el` | Learned attention data |
+| `~/.magnus/memory/` | Checksummed predecessor segments and single-parent agent ancestry |
 
 Active projects may also contain `.magnus-coord.md`, generated instructions at
 `.claude/magnus-instructions.md`, and per-agent memory below
