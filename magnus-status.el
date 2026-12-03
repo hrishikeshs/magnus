@@ -829,20 +829,11 @@ ephemeral round and COMPLETED is the latest successful round."
      start (point)
      `(face magnus-status-reviewing help-echo ,help))))
 
-(defun magnus-status--predecessor-id (instance)
-  "Return INSTANCE's durable predecessor ID, including hot reloads."
-  (condition-case nil
-      (cond
-       ((fboundp 'magnus-instance-effective-predecessor-id)
-        (magnus-instance-effective-predecessor-id instance))
-       ((fboundp 'magnus-instance-predecessor-id)
-        (magnus-instance-predecessor-id instance)))
-    (args-out-of-range nil)))
-
 (defun magnus-status--predecessor-label (instance)
   "Return a compact ancestry label for INSTANCE, or nil for a root agent.
 Historical storage errors remain visible but never prevent status rendering."
-  (when-let ((predecessor-id (magnus-status--predecessor-id instance)))
+  (when-let ((predecessor-id
+              (magnus-instance-effective-predecessor-id instance)))
     (condition-case nil
         (if-let ((record (magnus-forget-predecessor-summary instance)))
             (format "← %s [%s]"

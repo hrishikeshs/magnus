@@ -63,15 +63,9 @@ Reject a stale transient instead of migrating a replacement identity."
       (user-error "The selected migration source changed; close the menu and select it again"))
     current))
 
-(defun magnus-transient--migration-default-provider (&optional instance)
-  "Return the default destination provider for INSTANCE."
-  (magnus-migrate--default-provider
-   (or instance (magnus-transient--migration-source))))
-
 (defun magnus-transient--migration-provider-choices ()
   "Return ordinary interactive provider names."
-  (mapcar #'symbol-name
-          (magnus-migrate-destination-providers)))
+  (mapcar #'symbol-name (magnus-migrate-destination-providers)))
 
 (defun magnus-transient--migration-heading ()
   "Describe the immutable source selected for migration."
@@ -83,11 +77,8 @@ Reject a stale transient instead of migrating a replacement identity."
 (defun magnus-transient--migration-options-heading ()
   "Describe migration defaults for the selected source."
   (format "Destination (default: %s; uses its ordinary configured model)"
-          (magnus-transient--migration-default-provider)))
-
-(defun magnus-transient--migration-action-description ()
-  "Describe the migration action and its terminal predecessor lifecycle."
-  "Continue its work and permanently retire predecessor")
+          (magnus-migrate--default-provider
+           (magnus-transient--migration-source))))
 
 ;;;###autoload
 (defun magnus-migrate-dispatch ()
@@ -101,10 +92,7 @@ Reject a stale transient instead of migrating a replacement identity."
     (unless (magnus-migrate-destination-providers)
       (user-error "No ordinary interactive provider is available"))
     (setq magnus-transient--migration-context
-          (list :instance instance
-                :id (magnus-instance-id instance)
-                :name (magnus-instance-name instance)
-                :provider (or (magnus-instance-provider instance) 'claude)))
+          (list :instance instance :id (magnus-instance-id instance)))
     (transient-setup #'magnus-migrate-menu)))
 
 (defun magnus-transient--main-review-description ()
@@ -256,8 +244,8 @@ review actions."
 (transient-define-prefix magnus-migrate-menu ()
   "Continue one agent's work with a fresh provider identity."
   [1 :description magnus-transient--migration-heading
-   (1 "RET" magnus-transient-migrate
-    :description magnus-transient--migration-action-description)]
+   (1 "RET" "Continue its work and permanently retire predecessor"
+    magnus-transient-migrate)]
   [1 :description magnus-transient--migration-options-heading
    (1 "p" "Provider" "--provider="
     :choices #'magnus-transient--migration-provider-choices)])
@@ -266,22 +254,20 @@ review actions."
   "Run the migration described by `magnus-migrate-menu'."
   (interactive)
   (let* ((source (magnus-transient--migration-source))
-         (arguments (transient-args 'magnus-migrate-menu))
-         (provider-name (transient-arg-value "--provider=" arguments))
+         (provider-name (transient-arg-value
+                         "--provider=" (transient-args 'magnus-migrate-menu)))
          (provider (if provider-name
                        (intern provider-name)
-                     (magnus-transient--migration-default-provider source)))
+                     (magnus-migrate--default-provider source)))
          (name (magnus-instance-name source)))
     (if (yes-or-no-p
          (format
           (concat "Continue %s's work with a fresh %s agent? "
                   "%s will be permanently retired and cannot be resumed. ")
-          name provider
-          name))
+          name provider name))
         (progn
           (magnus-migrate source :provider provider)
-          (setq magnus-transient--migration-context nil)
-          (magnus-status-refresh))
+          (setq magnus-transient--migration-context nil))
       (setq magnus-transient--migration-context nil)
       (message "Migration cancelled"))))
 

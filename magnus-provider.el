@@ -31,14 +31,9 @@ Each entry has the form (OPERATION . FUNCTION)."
 Third-party adapters become discoverable after their provider library calls
 `magnus-provider-register'.  Magnus deliberately does not scan `load-path' for
 arbitrary adapter files."
-  (let (providers)
-    (maphash (lambda (provider _operations)
-               (when (symbolp provider)
-                 (push provider providers)))
-             magnus-provider--registry)
-    (sort providers
-          (lambda (left right)
-            (string< (symbol-name left) (symbol-name right))))))
+  (sort (cl-remove-if-not
+         #'symbolp (hash-table-keys magnus-provider--registry))
+        #'string<))
 
 (defun magnus-provider--load (provider)
   "Load PROVIDER's optional implementation when available."
@@ -77,10 +72,8 @@ does not implement OPERATION."
   "Return non-nil when INSTANCE's provider implements OPERATION."
   (let* ((provider (or (magnus-instance-provider instance) 'claude))
          (_loaded (magnus-provider--load provider)))
-    (and (functionp
-          (alist-get operation
-                     (gethash provider magnus-provider--registry)))
-         t)))
+    (functionp
+     (alist-get operation (gethash provider magnus-provider--registry)))))
 
 (defun magnus-provider-call-symbol (provider operation &rest arguments)
   "Call PROVIDER's OPERATION with ARGUMENTS.
@@ -101,10 +94,8 @@ provider does not implement OPERATION."
   "Return non-nil when PROVIDER symbol implements OPERATION."
   (when (symbolp provider)
     (magnus-provider--load-symbol provider)
-    (and (functionp
-          (alist-get operation
-                     (gethash provider magnus-provider--registry)))
-         t)))
+    (functionp
+     (alist-get operation (gethash provider magnus-provider--registry)))))
 
 (provide 'magnus-provider)
 ;;; magnus-provider.el ends here

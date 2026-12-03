@@ -137,12 +137,15 @@
          (serialized (magnus-instances-serialize child))
          (restored (magnus-persistence--deserialize-record serialized 1)))
     (should (equal (plist-get serialized :predecessor-id) "parent-agent"))
+    (should-not (plist-member serialized :memory-parent-id))
     (should (equal (magnus-instance-effective-predecessor-id restored)
                    "parent-agent"))
     ;; The ordinary mutable-update surface cannot reparent an identity.
     (magnus-instances-update child :predecessor-id "other-agent")
     (should (equal (magnus-instance-effective-predecessor-id child)
-                   "parent-agent"))))
+                   "parent-agent"))
+    (setf (magnus-instance-predecessor-id child) "../escape")
+    (should-error (magnus-persistence--validate-live-ancestry (list child)))))
 
 (ert-deftest magnus-persistence-legacy-record-is-a-lineage-root ()
   (let* ((record
@@ -164,39 +167,23 @@
     (should-error (magnus-persistence--deserialize-record invalid 1))
     (should-error (magnus-persistence--deserialize-record self 1))))
 
-(ert-deftest magnus-persistence-rejects-live-ancestry-cycle ()
-  (let* ((first
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "first")))
-         (second
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "second"))))
-    (setq first (plist-put first :predecessor-id "second"))
-    (setq second (plist-put second :predecessor-id "first"))
-    (should-error (magnus-persistence--deserialize-state (list first second)))))
-
-(ert-deftest magnus-persistence-rejects-loaded-predecessor-with-successor ()
-  (let* ((parent
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "parent")))
-         (child
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "child"))))
-    (setq child (plist-put child :predecessor-id "parent"))
-    (should-error
-     (magnus-persistence--deserialize-state (list parent child)))))
-
-(ert-deftest magnus-persistence-rejects-two-live-successors-for-one-parent ()
-  (let* ((first
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "first-child")))
-         (second
-          (magnus-instances-serialize
-           (magnus-persistence-tests--instance "second-child"))))
-    (setq first (plist-put first :predecessor-id "retired-parent"))
-    (setq second (plist-put second :predecessor-id "retired-parent"))
-    (should-error
-     (magnus-persistence--deserialize-state (list first second)))))
+(ert-deftest magnus-persistence-rejects-invalid-live-ancestry-graphs ()
+  (dolist (case
+           '((cycle ((first second) (second first)))
+             (loaded-parent ((parent nil) (child parent)))
+             (fork ((first-child retired-parent)
+                    (second-child retired-parent)))))
+    (ert-info ((symbol-name (car case)))
+      (should-error
+       (magnus-persistence--deserialize-state
+        (mapcar
+         (lambda (node)
+           (plist-put
+            (magnus-instances-serialize
+             (magnus-persistence-tests--instance (symbol-name (car node))))
+            :predecessor-id
+            (and (cadr node) (symbol-name (cadr node)))))
+         (cadr case)))))))
 
 (ert-deftest magnus-instance-predecessor-accessor-tolerates-old-live-vector ()
   (let* ((instance (magnus-persistence-tests--instance "old-vector"))

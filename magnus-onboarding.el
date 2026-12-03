@@ -90,23 +90,37 @@ PROVIDER has Magnus's legacy meaning of Claude Code."
     (magnus-instance-name instance))
    (magnus-instance-directory instance)))
 
+(defun magnus-onboarding-agent-home (instance)
+  "Return INSTANCE's managed project identity directory."
+  (directory-file-name
+   (file-name-directory (magnus-onboarding-memory-path instance))))
+
+(defun magnus-onboarding-validate-agent-home (instance &optional allow-missing)
+  "Return INSTANCE's safe managed home.
+When ALLOW-MISSING is non-nil, absent managed directories are permitted."
+  (let* ((home (magnus-onboarding-agent-home instance))
+         (agents (directory-file-name (file-name-directory home)))
+         (claude-directory (directory-file-name (file-name-directory agents))))
+    (dolist (directory (list claude-directory agents home))
+      (when (or (file-remote-p directory) (file-symlink-p directory))
+        (user-error "Unsafe Magnus agent directory: %s" directory))
+      (unless (or (file-directory-p directory)
+                  (and allow-missing (not (file-exists-p directory))))
+        (user-error "Magnus agent directory is unavailable: %s" directory)))
+    home))
+
 (defun magnus-onboarding-busy-path (instance)
   "Return the absolute busy-signal path for INSTANCE."
-  (expand-file-name
-   (concat (file-name-directory
-            (magnus-onboarding-memory-relative-path
-             (magnus-instance-name instance)))
-           "busy")
-   (magnus-instance-directory instance)))
+  (expand-file-name "busy" (magnus-onboarding-agent-home instance)))
 
 (defun magnus-onboarding-handoff-path (instance)
   "Return INSTANCE's optional durable fresh-session handoff path."
-  (expand-file-name
-   (concat (file-name-directory
-            (magnus-onboarding-memory-relative-path
-             (magnus-instance-name instance)))
-           "handoff.md")
-   (magnus-instance-directory instance)))
+  (expand-file-name "handoff.md" (magnus-onboarding-agent-home instance)))
+
+(defun magnus-onboarding-predecessor-memory-path (instance)
+  "Return INSTANCE's durable predecessor-memory snapshot path."
+  (expand-file-name "predecessor-memory.md"
+                    (magnus-onboarding-agent-home instance)))
 
 (cl-defun magnus-onboarding-build
     (instance-id name &key directory provider returning previous-trace

@@ -312,57 +312,50 @@ the row untouched."
                  name (error-message-string err))
         t)))))
 
-(defun magnus-process--rollback-creation
-    (instance directory coordination-attempted runtime-attempted external
-              runtime-owner coordination-snapshot)
-  "Release resources acquired by one failed INSTANCE creation transaction."
-  ;; Reverse acquisition order: runtime, coordination, registry.
-  (when runtime-attempted
-    (magnus-process--discard-created-runtime
-     instance external runtime-owner))
-  (when coordination-attempted
-    (magnus-process--restore-coord-ownership
-     directory coordination-snapshot))
-  (when (memq instance (magnus-instances-list))
-    (condition-case err
-        (magnus-instances-remove instance)
-      (error
-       ;; `magnus-instances-remove' mutates the registry before running its
-       ;; hook, so an error here is diagnostic rather than a ghost instance.
-       (message "Magnus: registry rollback hook failed for %s: %s"
-                (magnus-instance-name instance)
-                (error-message-string err))))))
-
 (defun magnus-process--create-transaction (instance starter)
   "Register INSTANCE and call STARTER as one rollback-safe transaction.
-STARTER receives INSTANCE and a non-nil external-provider flag.  On failure,
-release only the runtime, coordination state, and registry entry acquired by
-this call.  Return INSTANCE after successful startup."
+STARTER receives INSTANCE.  On failure,
+release only the coordination state and registry entry acquired by this call;
+STARTER owns its exact runtime cleanup.  Return INSTANCE after startup."
   (let* ((directory (magnus-instance-directory instance))
          (project-key (magnus-coord--normalized-directory directory))
          (coordination-snapshot
           (magnus-process--coord-ownership-snapshot
            project-key (magnus-instance-name instance)))
+         ;; Isolate nested creations from any caller's exact-runtime recorder.
+         (magnus-process--transaction-runtime-buffer nil)
          coordination-attempted
-         runtime-attempted
-         (magnus-process--transaction-runtime-buffer (list nil))
-         external
          committed)
     (unwind-protect
         (progn
           (magnus-instances-add instance)
           (setq coordination-attempted t)
           (magnus-coord-register-agent directory instance)
-          (setq external (magnus-provider-external-p instance)
-                runtime-attempted t)
-          (funcall starter instance external)
+          (funcall starter instance)
           (setq committed t)
           instance)
       (unless committed
-        (magnus-process--rollback-creation
-         instance project-key coordination-attempted runtime-attempted external
-         (car magnus-process--transaction-runtime-buffer)
-         coordination-snapshot)))))
+        ;; Repeating runtime cleanup here can stop a replacement installed by
+        ;; a provider callback while STARTER is already unwinding.
+        (let ((current
+               (magnus-instances-get (magnus-instance-id instance))))
+          ;; A stop callback may install a later live terminal while STARTER
+          ;; unwinds.  Keep that exact registered owner reachable, including
+          ;; the coordination claim acquired for its identity.
+          (unless (and current
+                       (magnus-process--instance-runtime-live-p current))
+            (when coordination-attempted
+              (magnus-process--restore-coord-ownership
+               project-key coordination-snapshot))
+            (when (memq instance (magnus-instances-list))
+              (condition-case err
+                  (magnus-instances-remove instance)
+                (error
+                 ;; Removal mutates the registry before running its hook, so this
+                 ;; error is diagnostic rather than a ghost instance.
+                 (message "Magnus: registry rollback hook failed for %s: %s"
+                          (magnus-instance-name instance)
+                          (error-message-string err)))))))))))
 
 (defun magnus-process-create (&optional directory name provider initial-message)
   "Create a new agent instance.
@@ -378,7 +371,7 @@ INITIAL-MESSAGE is included in the fresh provider's first turn when non-nil."
          (instance (magnus-instances-create dir instance-name provider)))
     (magnus-process--create-transaction
      instance
-     (lambda (candidate _external)
+     (lambda (candidate)
        (magnus-process-start-fresh candidate initial-message)))))
 
 (defun magnus-process-create-codex (&optional directory name initial-message)
@@ -479,13 +472,18 @@ Path is <directory>/.claude/agents/<name>/busy."
 
 (defun magnus-process--handoff-message (instance)
   "Return INSTANCE's safe durable handoff message, or nil."
-  (let* ((file (magnus-onboarding-handoff-path instance))
-         (home (directory-file-name (file-name-directory file))))
-    (when (file-exists-p file)
-      (unless (and (not (file-remote-p file))
-                   (file-directory-p home)
-                   (not (file-symlink-p home))
-                   (file-regular-p file)
+  (let ((file (magnus-onboarding-handoff-path instance))
+        (memory (magnus-onboarding-predecessor-memory-path instance)))
+    (when (magnus-instance-effective-predecessor-id instance)
+      (magnus-onboarding-validate-agent-home instance)
+      (unless (and (file-regular-p memory)
+                   (not (file-symlink-p memory))
+                   (file-readable-p memory)
+                   (> (or (file-attribute-size (file-attributes memory)) 0) 0))
+        (error "Missing or unsafe Magnus predecessor memory: %s" memory))
+      (unless (file-exists-p file)
+        (error "Missing Magnus handoff message: %s" file))
+      (unless (and (file-regular-p file)
                    (not (file-symlink-p file))
                    (file-readable-p file)
                    (<= (or (file-attribute-size (file-attributes file)) 0)
@@ -824,6 +822,14 @@ Reject persisted IDs which could escape the exact project's transcript root."
                (or (null attached) (eq attached process))))
     (kill-buffer buffer)))
 
+(defun magnus-process--publish-archived (instance)
+  "Publish INSTANCE as archived, then release project coordination."
+  (magnus-instances-update instance
+                           :status 'purged :buffer nil
+                           :purged-at (float-time))
+  (magnus-coord-unregister-agent
+   (magnus-instance-directory instance) instance))
+
 (defun magnus-process-kill (instance &optional force)
   "Kill the agent process for INSTANCE.
 If FORCE is non-nil, forcefully terminate."
@@ -852,16 +858,7 @@ The session ID is preserved so the agent can be resurrected later
 via `magnus-process-resurrect-purged'.  When SKIP-EXPERTISE-INDEX is non-nil,
 do not queue the ordinary archived-agent indexing job."
   (if (magnus-provider-external-p instance)
-      (progn
-        (magnus-provider-call instance 'stop)
-        (magnus-instances-update instance
-                                 :status 'purged
-                                 :buffer nil
-                                 :purged-at (float-time))
-        ;; Record the archived status before the last agent releases the
-        ;; project's coordination watcher.
-        (magnus-coord-unregister-agent
-         (magnus-instance-directory instance) instance))
+      (magnus-provider-call instance 'stop)
     ;; Graceful stop (same as kill, but we keep the instance)
     (when-let ((buffer (magnus-instance-buffer instance)))
       (when (buffer-live-p buffer)
@@ -872,14 +869,9 @@ do not queue the ordinary archived-agent indexing job."
               (with-current-buffer buffer
                 (vterm-send-key "C-c"))))
           (run-with-timer
-           1 nil #'magnus-process--finish-local-stop buffer process))))
-    (magnus-instances-update instance
-                             :status 'purged
-                             :buffer nil
-                             :purged-at (float-time))
-    ;; Keep coordination ordering identical across local and external providers.
-    (magnus-coord-unregister-agent
-     (magnus-instance-directory instance) instance))
+           1 nil #'magnus-process--finish-local-stop buffer process)))))
+  ;; Publish before releasing the last watcher for every provider.
+  (magnus-process--publish-archived instance)
   ;; Index expertise tags asynchronously for every provider.  Migration owns
   ;; a different terminal lifecycle and must not launch disposable background
   ;; work for an identity which is about to die.
@@ -1347,12 +1339,9 @@ migration-specific provider operation exists."
             (progn
               (let ((buffer
                      (if external
-			 (if first-message
-                             (magnus-provider-call instance 'start first-message)
-			   (magnus-provider-call instance 'start))
-                       (if first-message
-			   (magnus-process--spawn instance first-message)
-			 (magnus-process--spawn instance)))))
+                         (apply #'magnus-provider-call instance 'start
+                                (and first-message (list first-message)))
+                       (magnus-process--spawn instance first-message))))
 		(setq runtime
                       (or (car magnus-process--transaction-runtime-buffer)
 			  (and (bufferp buffer)
@@ -1361,9 +1350,9 @@ migration-specific provider operation exists."
                             (and (buffer-live-p owned)
 				 (cons owned (get-buffer-process owned)))))))
               (unless (and (consp runtime)
-			   (buffer-live-p (car runtime))
-			   (processp (cdr runtime))
-			   (process-live-p (cdr runtime)))
+                           (processp (cdr runtime))
+                           (magnus-process--runtime-owner-p
+                            instance (car runtime) (cdr runtime)))
 		(error "Provider `%s' did not expose a live terminal for %s"
                        (magnus-instance-provider instance)
                        (magnus-instance-name instance)))
@@ -1376,9 +1365,13 @@ migration-specific provider operation exists."
             ;; Cleanup is exact-owner fenced.  If a reentrant replacement runtime
             ;; won while this attempt failed, its buffer and running state remain
             ;; authoritative.
-            (unless (magnus-process--instance-runtime-live-p instance)
+            (when (and (eq (magnus-instances-get
+                            (magnus-instance-id instance))
+                           instance)
+                       (not (magnus-process--instance-runtime-live-p instance)))
               (setf (magnus-instance-buffer instance) nil
-                    (magnus-instance-status instance) 'stopped))))))))
+                    (magnus-instance-status instance) 'stopped
+                    (magnus-instance-session-id instance) nil))))))))
 
 ;;; Instance interaction
 
@@ -1432,8 +1425,13 @@ if a session ID exists, or spawn a fresh process."
      ;; Route that state through the same ordinary fresh-start helper so its
      ;; persisted handoff is delivered exactly like an initial creation task.
      ((and (eq status 'stopped)
-           (null buffer)
            (null (magnus-instance-session-id instance)))
+      ;; Sentinels intentionally retain dead output buffers.  A sessionless
+      ;; successor must still pass through fresh-start so its durable handoff
+      ;; cannot be bypassed on retry.
+      (unless (magnus-process--instance-runtime-live-p instance)
+        (when buffer
+          (magnus-process--discard-stale-local-buffer instance)))
       (magnus-process-start-fresh instance)
       (switch-to-buffer (magnus-instance-buffer instance)))
      ((magnus-provider-external-p instance)
@@ -1556,7 +1554,7 @@ Returns the new instance."
                     dir instance-name nil 'headless)))
     (magnus-process--create-transaction
      instance
-     (lambda (candidate _external)
+     (lambda (candidate)
        (magnus-process--spawn-headless candidate prompt)))))
 
 (defun magnus-process--spawn-headless (instance prompt)

@@ -49,6 +49,13 @@
     (let ((read-eval nil))
       (read (current-buffer)))))
 
+(ert-deftest magnus-forget-reservation-precedes-malformed-batch-member ()
+  (let ((reserved (magnus-test-forget--instance "/tmp" "reserved" "calm-owl")))
+    (cl-letf (((symbol-function 'magnus-migrate-active-p)
+               (lambda (candidate) (eq candidate reserved))))
+      (should-error (magnus-forget-archived-instances (list nil reserved))
+                    :type 'user-error))))
+
 (ert-deftest magnus-forget-archives-home-and-cleans-exact-owned-state ()
   (magnus-test-forget--isolated
     (let* ((root (make-temp-file "magnus-forget-success-" t))

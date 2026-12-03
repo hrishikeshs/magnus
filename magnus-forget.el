@@ -31,8 +31,6 @@
 (defvar magnus-process--instance-id nil)
 (defvar magnus-trace--instance nil)
 (defvar read-eval)
-(defvar magnus-forget--allow-migration-reservation nil
-  "Non-nil only inside migration's atomic predecessor replacement.")
 
 (declare-function magnus--agents-index-remove "magnus" (directory name))
 (declare-function magnus-attention-forget-instance
@@ -218,11 +216,6 @@ diagnostics."
   (when (and (file-exists-p path) (not (file-directory-p path)))
     (user-error "%s is not a directory: %s" description path)))
 
-(defun magnus-forget--source-home (instance)
-  "Return INSTANCE's project identity home."
-  (directory-file-name
-   (file-name-directory (magnus-onboarding-memory-path instance))))
-
 (defun magnus-forget--open-review (instance)
   "Return a loaded open review whose author is INSTANCE, if any."
   (let ((id (magnus-instance-id instance)))
@@ -232,7 +225,7 @@ diagnostics."
             (equal (magnus-review-author-instance-id review) id)))
      (magnus-review-list))))
 
-(defun magnus-forget--preflight-instance (instance seen-ids)
+(defun magnus-forget--preflight-instance (instance seen-ids authorized)
   "Return a forgetting plan for exact current INSTANCE.
 SEEN-IDS rejects duplicate batch members before any mutation."
   (unless (magnus-instance-p instance)
@@ -240,7 +233,7 @@ SEEN-IDS rejects duplicate batch members before any mutation."
   (let* ((id (magnus-instance-id instance))
          (name (magnus-instance-name instance))
          (directory (magnus-instance-directory instance)))
-    (when (and (not magnus-forget--allow-migration-reservation)
+    (when (and (not (eq instance authorized))
                (fboundp 'magnus-migrate-active-p)
                (magnus-migrate-active-p instance))
       (user-error "Agent %s is reserved by an active migration" name))
@@ -263,14 +256,10 @@ SEEN-IDS rejects duplicate batch members before any mutation."
                   name directory))
     (when (file-remote-p directory)
       (user-error "Cannot forget an agent in a remote project: %s" directory))
-    (let* ((source-home (magnus-forget--source-home instance))
-           (claude-directory
-            (directory-file-name (expand-file-name ".claude" directory)))
+    (let* ((source-home
+            (magnus-onboarding-validate-agent-home instance t))
            (agents-directory
-            (directory-file-name
-             (expand-file-name ".claude/agents" directory)))
-           (expected-home
-            (directory-file-name (expand-file-name name agents-directory)))
+            (directory-file-name (file-name-directory source-home)))
            (staged-home
             (expand-file-name (format ".magnus-forget-%s" id)
                               agents-directory))
@@ -280,20 +269,6 @@ SEEN-IDS rejects duplicate batch members before any mutation."
            (graveyard-root
             (directory-file-name
              (expand-file-name magnus-forgotten-agents-directory))))
-      (unless (string= source-home expected-home)
-        (user-error "Agent home escapes its managed project directory: %s"
-                    source-home))
-      (when (file-remote-p source-home)
-        (user-error "Agent home may not be remote: %s" source-home))
-      (dolist (managed-directory (list claude-directory agents-directory))
-        (when (file-symlink-p managed-directory)
-          (user-error "Refusing symlinked managed agent directory: %s"
-                      managed-directory)))
-      (when (file-symlink-p source-home)
-        (user-error "Refusing symlinked agent home: %s" source-home))
-      (when (and (file-exists-p source-home)
-                 (not (file-directory-p source-home)))
-        (user-error "Agent home is not a directory: %s" source-home))
       (when (and (file-directory-p agents-directory)
                  (not (file-in-directory-p
                        (file-truename agents-directory)
@@ -321,20 +296,20 @@ SEEN-IDS rejects duplicate batch members before any mutation."
        :project-directory project-directory
        :home-present-p (file-directory-p source-home)))))
 
-(defun magnus-forget--preflight (instances)
+(defun magnus-forget--preflight (instances &optional authorized)
   "Preflight every member of INSTANCES and return transaction plans."
   (unless (proper-list-p instances)
     (signal 'wrong-type-argument (list 'proper-list-p instances)))
   (let ((seen-ids (make-hash-table :test #'equal)) plans)
     (dolist (instance instances (nreverse plans))
-      (push (magnus-forget--preflight-instance instance seen-ids) plans))))
+      (push (magnus-forget--preflight-instance instance seen-ids authorized) plans))))
 
-(defun magnus-forget--validate-current (plans)
+(defun magnus-forget--validate-current (plans authorized)
   "Revalidate exact registry and review ownership for PLANS."
   (dolist (plan plans)
     (let* ((instance (magnus-forget--plan-instance plan))
            (id (magnus-instance-id instance)))
-      (when (and (not magnus-forget--allow-migration-reservation)
+      (when (and (not (eq instance authorized))
                  (fboundp 'magnus-migrate-active-p)
                  (magnus-migrate-active-p instance))
         (user-error "Agent %s is reserved by an active migration"
@@ -656,11 +631,10 @@ Return non-nil only when every created record is absent afterwards."
   successor)
 
 (defun magnus-forget--validate-replacement-current
-    (plans predecessor successor)
-  "Validate exact replacement ownership for PLANS at the commit boundary.
+    (predecessor successor)
+  "Validate exact replacement ownership at the commit boundary.
 PREDECESSOR must remain current and SUCCESSOR must remain dormant outside the
 live registry."
-  (magnus-forget--validate-current plans)
   (magnus-forget--validate-successor predecessor successor)
   (when (memq successor magnus-instances)
     (user-error "Successor %s is already in the live registry"
@@ -681,12 +655,118 @@ live registry."
                     (magnus-instance-name predecessor)))))
   successor)
 
-(defun magnus-forget--replacement-registry (plans successor)
-  "Return current registry with PLANS replaced by dormant SUCCESSOR."
-  (cons successor (magnus-forget--registry-without plans)))
+(defun magnus-forget--rollback-batch (plans old-registry remaining-registry registry-mutated err)
+  "Recover a failed batch removal and propagate ERR."
+  (let ((homes-restored (magnus-forget--restore-homes plans))
+        (registry-restored (not registry-mutated))
+        fallback-committed)
+    (if homes-restored
+	(when registry-mutated
+          (setq magnus-instances old-registry)
+          (condition-case restore-error
+              (progn
+		(magnus-forget--save-required)
+		(setq registry-restored t))
+            (error
+             (message "Magnus: could not persist registry rollback: %s"
+                      (error-message-string restore-error)))))
+      ;; Rollback can fail after restoring an earlier batch member.
+      ;; Re-hide those successful restores before publishing the
+      ;; terminal forget, or their homes would become dormant agents.
+      (unless remaining-registry
+	(setq remaining-registry
+              (magnus-forget--registry-without plans)))
+      (setq magnus-instances remaining-registry)
+      (if (magnus-forget--requarantine-homes plans)
+          (condition-case fallback-error
+              (progn
+		(magnus-forget--save-required)
+		(magnus-forget--post-commit plans)
+		(magnus-forget--run-changed-hook)
+		(setq fallback-committed t))
+            (error
+             (message "Magnus: could not persist recovery state: %s"
+                      (error-message-string fallback-error))))
+	(message
+         "Magnus: incomplete home rollback needs manual recovery; graveyard records retained")))
+    (when (and homes-restored registry-restored)
+      (magnus-forget--remove-records plans))
+    (if fallback-committed
+	;; Preserve the public error behavior while making the durable
+	;; terminal outcome explicit to transactional callers.  ERR is
+	;; retained verbatim as the second data item for diagnostics.
+	(signal 'magnus-forget-committed
+		(list (error-message-string err) err))
+      (signal (car err) (cdr err)))))
+
+(defun magnus-forget--transaction
+    (instances &optional successor authorized commit-validator)
+  "Forget INSTANCES, optionally replacing a single predecessor with SUCCESSOR.
+Only exact AUTHORIZED may bypass an active migration reservation.
+COMMIT-VALIDATOR is migration's optional final handoff proof."
+  (let* ((plans (magnus-forget--preflight instances authorized))
+         (forgotten-at (float-time))
+         old-registry remaining-registry registry-mutated committed failure)
+    (when plans
+      (cl-flet ((validate ()
+                  (magnus-forget--validate-current plans authorized)
+                  (when successor
+                    (magnus-forget--validate-replacement-current
+                     (car instances) successor)
+                    (when commit-validator (funcall commit-validator)))))
+        (condition-case err
+            (progn
+              (dolist (plan plans)
+                (magnus-forget--close-instance-buffers
+                 (magnus-forget--plan-instance plan)))
+              (validate)
+              (dolist (plan plans)
+                (magnus-forget--prepare-record plan forgotten-at))
+              ;; Record writes may run file handlers; retain the batch's
+              ;; ownership check before moving any canonical home.
+              (validate)
+              (dolist (plan plans)
+                (magnus-forget--move-home plan))
+              (validate)
+              ;; Buffer callbacks can change unrelated entries.  Snapshot late.
+              (setq old-registry magnus-instances
+                    remaining-registry (magnus-forget--registry-without plans)
+                    magnus-instances (if successor (cons successor remaining-registry)
+                                       remaining-registry)
+                    registry-mutated t)
+              (let ((inhibit-quit t))
+                (magnus-forget--save-required)
+                (setq committed t)))
+          ((error quit)
+           (let ((inhibit-quit t))
+             (cond
+              (committed (setq failure err))
+              (successor
+               ;; Restore registry authority before fallible filesystem work.
+               ;; Never publish the child as a fallback for a failed replacement.
+               (when registry-mutated (setq magnus-instances old-registry))
+               (if (and (magnus-forget--restore-homes plans)
+                        (magnus-forget--remove-records plans))
+                   (signal (car err) (cdr err))
+                 (signal 'magnus-forget-rollback-incomplete
+                         (list (error-message-string err) err))))
+              (t (magnus-forget--rollback-batch
+                  plans old-registry remaining-registry registry-mutated err)))))))
+      (condition-case err
+          (let ((inhibit-quit t))
+            (magnus-forget--post-commit plans)
+            (magnus-forget--run-changed-hook))
+        ((error quit)
+         (when failure (message "Magnus: committed cleanup also failed: %s"
+                                (error-message-string err)))
+         (unless failure (setq failure err))))
+      (when failure
+        (signal 'magnus-forget-committed
+                (list (error-message-string failure) failure))))
+    (if successor successor (length plans))))
 
 (cl-defun magnus-forget-replace-archived-instance
-    (predecessor successor &key migration-token)
+    (predecessor successor &key migration-token commit-validator)
   "Atomically replace archived PREDECESSOR with dormant SUCCESSOR.
 
 SUCCESSOR must not yet appear in `magnus-instances'.  It must have a fresh
@@ -695,6 +775,8 @@ session or runtime.  Provider startup happens only after this durable swap.
 
 MIGRATION-TOKEN is an internal one-use capability bound to this exact
 predecessor and successor.  Ordinary callers must leave it nil.
+COMMIT-VALIDATOR is an internal migration-only handoff proof run at each
+transaction ownership boundary.  Ordinary callers must leave it nil.
 
 The predecessor home and graveyard record use the ordinary permanent-forget
 transaction.  A failed save keeps the predecessor authoritative and attempts
@@ -720,78 +802,11 @@ predecessor.  Return SUCCESSOR after a clean commit."
        (magnus-instance-name predecessor)))
     (when (and migration-token (not migration-active))
       (user-error "Migration replacement authorization is no longer active"))
-    (let* ((magnus-forget--allow-migration-reservation migration-authorized)
-           (plans (magnus-forget--preflight (list predecessor)))
-           (forgotten-at (float-time))
-           old-registry registry-mutated committed)
-      (condition-case err
-          (progn
-            ;; Close only predecessor-owned resources.  Sentinels and observers
-            ;; may mutate unrelated registry entries, so snapshot no registry yet.
-            (magnus-forget--close-instance-buffers predecessor)
-            (magnus-forget--validate-replacement-current
-             plans predecessor successor)
-            (dolist (plan plans)
-              (magnus-forget--prepare-record plan forgotten-at))
-            (dolist (plan plans)
-              (magnus-forget--move-home plan))
-            ;; Moving the home is filesystem-only, but prove exact ownership
-            ;; again at the irreversible registry boundary.
-            (magnus-forget--validate-replacement-current
-             plans predecessor successor)
-            (setq old-registry magnus-instances
-                  magnus-instances
-                  (magnus-forget--replacement-registry plans successor)
-                  registry-mutated t)
-            (let ((inhibit-quit t))
-              (magnus-forget--save-required)
-              (setq committed t)))
-	((error quit)
-	 (if committed
-             (progn
-               (condition-case cleanup-error
-                   (let ((inhibit-quit t))
-                     (magnus-forget--post-commit plans)
-                     (magnus-forget--run-changed-hook))
-		 ((error quit)
-                  (message
-                   "Magnus: replacement committed; cleanup also failed: %s"
-                   (error-message-string cleanup-error))))
-               (signal 'magnus-forget-committed
-                       (list (error-message-string err) err)))
-           (let ((inhibit-quit t))
-             ;; `magnus-persistence--atomic-write' has no fallible operation after
-             ;; its rename.  Therefore a save error proves the predecessor remains
-             ;; the durable authority; restore that same authority in memory before
-             ;; attempting fallible filesystem rollback.  Never publish a child as
-             ;; an improvised recovery path after its commit already failed.
-             (when registry-mutated
-               (setq magnus-instances old-registry))
-             (if (magnus-forget--restore-homes plans)
-		 (if (magnus-forget--remove-records plans)
-                     (signal (car err) (cdr err))
-                   ;; The authoritative predecessor and its canonical home are
-                   ;; restored, but the retained record would block a retry.
-                   ;; Report that durable recovery evidence explicitly instead
-                   ;; of misclassifying this as a clean rollback.
-                   (signal 'magnus-forget-rollback-incomplete
-                           (list (error-message-string err) err)))
-               ;; The predecessor still owns both durable and in-memory registry
-               ;; state, but its canonical project home needs manual recovery from
-               ;; the retained graveyard/staging record.  This is explicitly not a
-               ;; rollback-safe ordinary error for the migration controller.
-               (signal 'magnus-forget-rollback-incomplete
-                       (list (error-message-string err) err)))))))
-      (when committed
-	(condition-case cleanup-error
-            (let ((inhibit-quit t))
-              (magnus-forget--post-commit plans)
-              (magnus-forget--run-changed-hook))
-          ((error quit)
-           (signal 'magnus-forget-committed
-                   (list (error-message-string cleanup-error)
-			 cleanup-error)))))
-      successor)))
+    (when (and commit-validator (not migration-authorized))
+      (user-error "A replacement commit validator requires migration authority"))
+    (magnus-forget--transaction
+     (list predecessor) successor (and migration-authorized predecessor)
+     commit-validator)))
 
 (defun magnus-forget-archived-instances (instances)
   "Permanently forget exact current archived INSTANCES and return their count.
@@ -799,10 +814,7 @@ Every candidate is preflighted before any mutation.  Each project identity
 home is copied to `magnus-forgotten-agents-directory' before its original is
 hidden with an atomic same-parent rename.  The registry is replaced and saved
 once for the whole batch; a failed save restores both registry and homes."
-  ;; This public boundary deliberately ignores migration's dynamically scoped
-  ;; internal replacement exemption.  Buffer and persistence callbacks can
-  ;; reenter this command; the nested public call must never inherit authority
-  ;; to consume the reserved predecessor.
+  ;; Preserve reservation error precedence even for a mixed invalid batch.
   (unless (proper-list-p instances)
     (signal 'wrong-type-argument (list 'proper-list-p instances)))
   (dolist (instance instances)
@@ -811,103 +823,7 @@ once for the whole batch; a failed save restores both registry and homes."
                (magnus-migrate-active-p instance))
       (user-error "Agent %s is reserved by an active migration"
                   (magnus-instance-name instance))))
-  (let* ((plans (magnus-forget--preflight instances))
-         (count (length plans))
-         (forgotten-at (float-time))
-         old-registry remaining-registry registry-mutated committed)
-    (when plans
-      (condition-case err
-          (progn
-            ;; Purged runtimes should already be exiting.  Close any exact-ID
-            ;; survivor before taking the graveyard snapshot.
-            (dolist (plan plans)
-              (magnus-forget--close-instance-buffers
-               (magnus-forget--plan-instance plan)))
-            (dolist (plan plans)
-              (magnus-forget--prepare-record plan forgotten-at))
-            (magnus-forget--validate-current plans)
-            (dolist (plan plans)
-              (magnus-forget--move-home plan))
-            (magnus-forget--validate-current plans)
-            ;; Buffer teardown above can run sentinels and public hooks.  Fence
-            ;; the complete registry only now so unrelated lifecycle changes
-            ;; cannot be overwritten by an earlier whole-list snapshot.
-            (setq old-registry magnus-instances
-                  remaining-registry (magnus-forget--registry-without plans)
-                  magnus-instances remaining-registry
-                  registry-mutated t)
-            ;; Keep the durable write and its in-memory phase flag in one
-            ;; non-quittable region.  A pending C-g may be delivered as soon
-            ;; as the binding unwinds, but the handler can then distinguish a
-            ;; committed forget from a rollback-safe failure.
-            (let ((inhibit-quit t))
-              (magnus-forget--save-required)
-              (setq committed t)))
-        ((error quit)
-         (if committed
-             ;; The registry save is the irreversible boundary.  Never put
-             ;; homes or registry entries back after it, even when C-g lands
-             ;; before post-commit cleanup starts.
-             (progn
-               (let ((inhibit-quit t))
-                 (magnus-forget--post-commit plans)
-                 (magnus-forget--run-changed-hook))
-               (signal 'magnus-forget-committed
-                       (list (error-message-string err) err)))
-           (let* ((inhibit-quit t)
-                  (homes-restored (magnus-forget--restore-homes plans))
-                  (registry-restored (not registry-mutated))
-                  fallback-committed)
-             (if homes-restored
-                 (when registry-mutated
-                   (setq magnus-instances old-registry)
-                   (condition-case restore-error
-                       (progn
-                         (magnus-forget--save-required)
-                         (setq registry-restored t))
-                     (error
-                      (message "Magnus: could not persist registry rollback: %s"
-                               (error-message-string restore-error)))))
-               ;; Rollback can fail after restoring an earlier batch member.
-               ;; Re-hide those successful restores before publishing the
-               ;; terminal forget, or their homes would become dormant agents.
-               (unless remaining-registry
-                 (setq remaining-registry
-                       (magnus-forget--registry-without plans)))
-               (setq magnus-instances remaining-registry)
-               (if (magnus-forget--requarantine-homes plans)
-                   (condition-case fallback-error
-                       (progn
-                         (magnus-forget--save-required)
-                         (magnus-forget--post-commit plans)
-                         (magnus-forget--run-changed-hook)
-                         (setq fallback-committed t))
-                     (error
-                      (message "Magnus: could not persist recovery state: %s"
-                               (error-message-string fallback-error))))
-                 (message
-                  "Magnus: incomplete home rollback needs manual recovery; graveyard records retained")))
-             (when (and homes-restored registry-restored)
-               (magnus-forget--remove-records plans))
-             (if fallback-committed
-                 ;; Preserve the public error behavior while making the durable
-                 ;; terminal outcome explicit to transactional callers.  ERR is
-                 ;; retained verbatim as the second data item for diagnostics.
-                 (signal 'magnus-forget-committed
-                         (list (error-message-string err) err))
-               (signal (car err) (cdr err)))))))
-      (when committed
-        ;; Remove the quarantined project copy before observers run, minimizing
-        ;; the crash window in which the forgotten home still exists locally.
-        (condition-case cleanup-error
-            (let ((inhibit-quit t))
-              (magnus-forget--post-commit plans)
-              (magnus-forget--run-changed-hook))
-          ((error quit)
-           (signal 'magnus-forget-committed
-                   (list (error-message-string cleanup-error)
-                         cleanup-error))))))
-    count))
+  (magnus-forget--transaction instances))
 
 (provide 'magnus-forget)
 ;;; magnus-forget.el ends here

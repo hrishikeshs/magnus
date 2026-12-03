@@ -94,6 +94,20 @@
              ((symbol-function 'magnus-status-refresh) #'ignore))
      ,@body))
 
+(cl-defmacro magnus-test-migrate--fixture
+    ((root source child memory contents) &rest body)
+  "Run BODY with a registered SOURCE, dormant CHILD, and memory CONTENTS."
+  (declare (indent 1) (debug ((symbolp symbolp symbolp symbolp form) body)))
+  `(magnus-test-migrate--isolated
+     (let* ((,root (make-temp-file "magnus-migration-" t))
+            (,source (magnus-test-migrate--source ,root))
+            (,child (magnus-test-migrate--child ,source))
+            (,memory (magnus-test-migrate--write-memory ,source ,contents)))
+       (setq magnus-instances (list ,source))
+       (unwind-protect
+           (progn ,@body)
+         (delete-directory ,root t)))))
+
 (ert-deftest magnus-migrate-requires-a-safe-nonempty-first-person-memory ()
   (magnus-test-migrate--isolated
     (let* ((root (make-temp-file "magnus-memory-required-" t))
@@ -129,9 +143,9 @@
       (unwind-protect
           (progn
             (setq home
-                  (magnus-migrate--prepare-handoff
-                   source child source-memory nil))
-            (let ((copy (magnus-migrate--handoff-memory-path child))
+                  (car (magnus-migrate--prepare-handoff
+                        source child source-memory nil)))
+            (let ((copy (magnus-onboarding-predecessor-memory-path child))
                   (handoff (magnus-onboarding-handoff-path child)))
               (should (equal (magnus-migrate--file-digest source-memory)
                              (magnus-migrate--file-digest copy)))
@@ -231,21 +245,24 @@
                      'magnus-forget-replace-archived-instance)
                     (lambda (predecessor successor &rest options)
                       (should (eq predecessor source))
-                      (should (equal options '(:migration-token nil)))
+                      (should-not (plist-get options :migration-token))
+                      (should (functionp
+                               (plist-get options :commit-validator)))
+                      (funcall (plist-get options :commit-validator))
                       (should-not (memq successor magnus-instances))
                       (should (eq (magnus-instance-status successor) 'stopped))
                       (should-not (magnus-instance-session-id successor))
                       (setq magnus-instances (list successor))
                       successor)))
                 (should (eq (magnus-migrate--run
-                             source child memory trace nil)
+                             source child trace nil)
                             child))))
             (should (eq (magnus-instance-status child) 'running))
             (should (string-match-p "swift-wolf" received))
             (should (string-match-p "Codex agent" received))
             (should
              (string-match-p
-              (regexp-quote (magnus-migrate--handoff-memory-path child))
+              (regexp-quote (magnus-onboarding-predecessor-memory-path child))
               received))
             (should (string-match-p (regexp-quote trace) received)))
         (delete-directory root t)))))
@@ -274,7 +291,7 @@
                  ((symbol-function 'magnus-migrate--restore-source)
                   (lambda (&rest _) (setq restored t))))
               (should (eq (magnus-migrate--run
-                           source child memory nil nil)
+                           source child nil nil)
                           child))
               (should (equal magnus-instances (list child)))
               (should (eq (magnus-instance-status child) 'stopped))
@@ -282,7 +299,7 @@
               (should saved)
               (should-not restored)
               (should (file-regular-p
-                       (magnus-migrate--handoff-memory-path child)))))
+                       (magnus-onboarding-predecessor-memory-path child)))))
         (delete-directory root t)))))
 
 (ert-deftest magnus-migrate-archived-source-needs-neither-session-nor-provider ()
@@ -307,9 +324,9 @@
                       ((symbol-function 'magnus--generate-random-name)
                        (lambda (_existing) "calm-hare"))
                       ((symbol-function 'magnus-migrate--run)
-                       (lambda (actual-source child memory trace token)
+                       (lambda (actual-source child trace token)
                          (setq observed
-                               (list actual-source child memory trace token))
+                               (list actual-source child trace token))
                          child)))
               (let ((child (magnus-migrate source :provider 'gemini)))
                 (should (eq (car observed) source))
@@ -347,34 +364,13 @@
            (child (magnus-test-migrate--child source))
            (other (magnus-test-migrate--child
                    source "other-agent" "wise-fox"))
-           (token (make-symbol "migration-token"))
-           (reservation
-            (vector (magnus-instance-id source)
-                    (magnus-instance-id child) token nil)))
+           (token (list child)))
       (setq magnus-instances (list source))
-      (puthash (magnus-instance-id source) reservation magnus-migrate--active)
+      (puthash (magnus-instance-id source) token magnus-migrate--active)
       (should-not (magnus-migrate--claim-replacement source other token))
-      (should-not (magnus-migrate--claim-replacement source child 'wrong))
+      (should-not (magnus-migrate--claim-replacement source child (list child)))
       (should (magnus-migrate--claim-replacement source child token))
       (should-not (magnus-migrate--claim-replacement source child token)))))
-
-(ert-deftest magnus-migrate-successor-keeps-one-immutable-predecessor ()
-  (magnus-test-migrate--isolated
-    (let* ((root (make-temp-file "magnus-successor-pointer-" t))
-           (source (magnus-test-migrate--source root))
-           (child (magnus-instances-create-successor
-                   root "calm-hare" 'codex (magnus-instance-id source))))
-      (unwind-protect
-          (progn
-            (should (equal
-                     (magnus-instance-effective-predecessor-id child)
-                     "source-agent"))
-            (should (equal (plist-get (magnus-instances-serialize child)
-                                     :predecessor-id)
-                           "source-agent"))
-            (should-not (plist-member (magnus-instances-serialize child)
-                                      :memory-parent-id)))
-        (delete-directory root t)))))
 
 (provide 'magnus-migrate-tests)
 ;;; magnus-migrate-tests.el ends here

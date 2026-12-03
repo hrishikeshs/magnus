@@ -47,7 +47,8 @@
 (defun magnus-migrate-active-p (instance)
   "Return non-nil when exact INSTANCE is reserved by a live migration."
   (and (magnus-instance-p instance)
-       (gethash (magnus-instance-id instance) magnus-migrate--active)))
+       (gethash (magnus-instance-id instance) magnus-migrate--active)
+       t))
 
 (defun magnus-migrate--claim-replacement (predecessor successor token)
   "Claim TOKEN once for exact PREDECESSOR to SUCCESSOR replacement."
@@ -55,16 +56,13 @@
                          (magnus-instance-id predecessor)))
          (reservation (and source-id
                            (gethash source-id magnus-migrate--active))))
-    (when (and (vectorp reservation)
-               (= (length reservation) 4)
-               (equal (aref reservation 0) source-id)
-               (equal (aref reservation 1)
-                      (and (magnus-instance-p successor)
-                           (magnus-instance-id successor)))
-               (eq (aref reservation 2) token)
-               (not (aref reservation 3))
+    (when (and (magnus-instance-p successor)
+               (consp token)
+               (eq token reservation)
+               (eq (car token) successor)
                (eq (magnus-instances-get source-id) predecessor))
-      (aset reservation 3 t)
+      ;; Consuming the exact successor object makes the capability one-use.
+      (setcar token nil)
       t)))
 
 (defun magnus-migrate--read-source ()
@@ -115,27 +113,21 @@
 (defun magnus-migrate--default-provider (source)
   "Return a deterministic ordinary destination provider for SOURCE."
   (let* ((source-provider (or (magnus-instance-provider source) 'claude))
-         (providers (magnus-migrate-destination-providers))
-         (builtin-preference
-          (pcase source-provider
-            ('claude 'codex)
-            ('codex 'claude)))
-         (other (cl-find-if
-                 (lambda (provider) (not (eq provider source-provider)))
-                 providers)))
-    (or (and (memq builtin-preference providers) builtin-preference)
-        other
-        (and (memq source-provider providers) source-provider)
-        (user-error "No ordinary interactive provider is available"))))
+         (providers (magnus-migrate-destination-providers)))
+    (if (eq source-provider 'claude)
+        (or (and (memq 'codex providers) 'codex)
+            (cl-find-if (lambda (provider) (not (eq provider 'claude)))
+                        providers)
+            'claude)
+      ;; Claude is Magnus's built-in ordinary provider and always available.
+      'claude)))
 
 (defun magnus-migrate--source-memory (source)
   "Return SOURCE's safe, nonempty first-person memory path."
-  (let* ((file (magnus-onboarding-memory-path source))
-         (home (directory-file-name (file-name-directory file))))
+  (let ((file (magnus-onboarding-memory-path source)))
+    (magnus-onboarding-validate-agent-home source)
     (unless (and (file-name-absolute-p file)
                  (not (file-remote-p file))
-                 (file-directory-p home)
-                 (not (file-symlink-p home))
                  (file-regular-p file)
                  (not (file-symlink-p file))
                  (file-readable-p file)
@@ -254,10 +246,7 @@ Trace discovery is optional and may never prevent migration."
            ;; A stopped predecessor has no provider runtime to consult.  This
            ;; keeps old or temporarily unavailable providers from becoming a
            ;; source-side migration requirement.
-           (magnus-instances-update
-            source :status 'purged :buffer nil :purged-at (float-time))
-           (magnus-coord-unregister-agent
-            (magnus-instance-directory source) source))
+           (magnus-process--publish-archived source))
           (_
            (user-error "Agent %s cannot be frozen from state %s"
                        (magnus-instance-name source)
@@ -270,9 +259,6 @@ Trace discovery is optional and may never prevent migration."
       (signal (car archive-failure) (cdr archive-failure)))
     (when replacement-runtimes
       (error "A replacement terminal appeared while freezing %s"
-             (magnus-instance-name source)))
-    (when (magnus-migrate--live-runtimes source)
-      (error "A terminal remained live while freezing %s"
              (magnus-instance-name source)))))
 
 (defun magnus-migrate--restore-source (source original-status)
@@ -317,16 +303,6 @@ Trace discovery is optional and may never prevent migration."
     (_ (capitalize
         (replace-regexp-in-string "[-_]" " " (symbol-name provider))))))
 
-(defun magnus-migrate--child-home (child)
-  "Return CHILD's managed project home."
-  (directory-file-name
-   (file-name-directory (magnus-onboarding-memory-path child))))
-
-(defun magnus-migrate--handoff-memory-path (child)
-  "Return CHILD's stable predecessor-memory snapshot path."
-  (expand-file-name "predecessor-memory.md"
-                    (magnus-migrate--child-home child)))
-
 (defun magnus-migrate--handoff-text (source memory-path trace-path)
   "Return natural continuity text for SOURCE and concrete handoff paths."
   (let ((name (magnus-instance-name source))
@@ -351,18 +327,9 @@ Trace discovery is optional and may never prevent migration."
      "\n\nYou're a new agent, so use your own judgment about how to continue.")))
 
 (defun magnus-migrate--write-private-file (file contents)
-  "Atomically write CONTENTS to new private FILE."
-  (let* ((directory (file-name-directory file))
-         (temporary (make-temp-file
-                     (expand-file-name ".magnus-handoff-" directory))))
-    (unwind-protect
-        (progn
-          (write-region contents nil temporary nil 'silent)
-          (set-file-modes temporary #o600)
-          (rename-file temporary file nil)
-          (setq temporary nil))
-      (when (and temporary (file-exists-p temporary))
-        (ignore-errors (delete-file temporary)))))
+  "Write CONTENTS exclusively to new private FILE."
+  (write-region contents nil file nil 'silent nil 'excl)
+  (set-file-modes file #o600)
   file)
 
 (defun magnus-migrate--file-digest (file)
@@ -372,50 +339,100 @@ Trace discovery is optional and may never prevent migration."
     (insert-file-contents-literally file)
     (secure-hash 'sha256 (current-buffer))))
 
+(defun magnus-migrate--file-identity (file)
+  "Return FILE's Emacs-28-compatible (DEVICE . INODE) identity, or nil."
+  (when-let ((attributes (file-attributes file)))
+    (let ((device (file-attribute-device-number attributes))
+          (inode (file-attribute-inode-number attributes)))
+      (and device inode (cons device inode)))))
+
+(defun magnus-migrate--directory-owner-p (directory identity)
+  "Return non-nil while DIRECTORY retains exact IDENTITY."
+  (and (stringp directory) identity
+       (file-directory-p directory)
+       (not (file-symlink-p directory))
+       (equal identity (magnus-migrate--file-identity directory))))
+
+(defun magnus-migrate--handoff-owner-p (child owner)
+  "Return non-nil while exact OWNER still owns CHILD's handoff home."
+  (let ((home (car-safe owner)) (identity (cdr-safe owner)))
+    (and (equal home (magnus-onboarding-agent-home child))
+         (magnus-migrate--directory-owner-p home identity))))
+
+(defun magnus-migrate--validate-handoff (child owner)
+  "Return OWNER after validating CHILD's exact published handoff."
+  (unless (magnus-migrate--handoff-owner-p child owner)
+    (error "Successor handoff ownership changed for %s"
+           (magnus-instance-name child)))
+  (dolist (file (list (magnus-onboarding-predecessor-memory-path child)
+                      (magnus-onboarding-handoff-path child)))
+    (unless (and (file-regular-p file)
+                 (not (file-symlink-p file))
+                 (file-readable-p file)
+                 (> (or (file-attribute-size (file-attributes file)) 0) 0))
+      (error "Successor handoff artifact is unavailable: %s" file)))
+  owner)
+
 (defun magnus-migrate--prepare-handoff
     (source child source-memory trace-path)
   "Create CHILD's stable handoff from SOURCE-MEMORY and TRACE-PATH.
-Return CHILD's newly-created home."
-  (let* ((home (magnus-migrate--child-home child))
-         (agents (directory-file-name (file-name-directory home)))
-         (claude-directory (directory-file-name (file-name-directory agents)))
-         (memory (magnus-migrate--handoff-memory-path child))
-         (handoff (magnus-onboarding-handoff-path child))
-         created)
+Return an exact ownership token for CHILD's newly-created home."
+  (let* ((home (magnus-onboarding-validate-agent-home child t))
+         (parent (file-name-directory home))
+         (memory (magnus-onboarding-predecessor-memory-path child))
+         staging staging-identity staged-memory staged-handoff owner)
     (when (or (file-exists-p home) (file-symlink-p home))
       (user-error "Successor home already exists: %s" home))
-    (dolist (directory (list claude-directory agents))
-      (when (file-symlink-p directory)
-        (user-error "Refusing symlinked Magnus handoff directory: %s"
-                    directory))
-      (when (and (file-exists-p directory) (not (file-directory-p directory)))
-        (user-error "Magnus handoff parent is not a directory: %s" directory)))
     (condition-case err
         (progn
-          (make-directory home t)
-          (setq created t)
-          (set-file-modes home #o700)
-          (copy-file source-memory memory nil nil nil t)
-          (set-file-modes memory #o600)
+          (setq staging
+                (make-temp-file
+                 (expand-file-name ".magnus-handoff-" parent) t)
+                staging-identity (magnus-migrate--file-identity staging)
+                staged-memory
+                (expand-file-name "predecessor-memory.md" staging)
+                staged-handoff (expand-file-name "handoff.md" staging))
+          (unless staging-identity
+            (error "Could not identify successor handoff staging directory"))
+          ;; Build privately, then publish with one no-overwrite rename.  This
+          ;; never writes predecessor data into a concurrently-created home.
+          (set-file-modes staging #o700)
+          (unless (magnus-migrate--directory-owner-p
+                   staging staging-identity)
+            (error "Successor handoff staging ownership changed"))
+          (copy-file source-memory staged-memory nil nil nil t)
+          (set-file-modes staged-memory #o600)
           (unless (equal (magnus-migrate--file-digest source-memory)
-                         (magnus-migrate--file-digest memory))
+                         (magnus-migrate--file-digest staged-memory))
             (error "Predecessor memory changed while it was copied"))
+          (unless (magnus-migrate--directory-owner-p
+                   staging staging-identity)
+            (error "Successor handoff staging ownership changed"))
           (magnus-migrate--write-private-file
-           handoff (magnus-migrate--handoff-text source memory trace-path))
-          home)
+           staged-handoff
+           (magnus-migrate--handoff-text source memory trace-path))
+          (unless (magnus-migrate--directory-owner-p
+                   staging staging-identity)
+            (error "Successor handoff staging ownership changed"))
+          ;; Install the canonical ownership token before publication.  If a
+          ;; file handler renames and then signals (or C-g lands), cleanup can
+          ;; recognize the directory on either side of the rename.
+          (setq owner (cons home staging-identity))
+          (let ((inhibit-quit t))
+            (rename-file staging home nil)
+            (setq staging nil))
+          (magnus-migrate--validate-handoff child owner))
       ((error quit)
-       (when (and created (file-directory-p home)
-                  (not (file-symlink-p home)))
+       (when (magnus-migrate--handoff-owner-p child owner)
          (ignore-errors (delete-directory home t)))
+       (when (magnus-migrate--directory-owner-p staging staging-identity)
+         (ignore-errors (delete-directory staging t)))
        (signal (car err) (cdr err))))))
 
-(defun magnus-migrate--discard-handoff (child home)
-  "Remove CHILD's uncommitted handoff HOME when it is still safe."
-  (when (and (stringp home)
-             (equal home (magnus-migrate--child-home child))
-             (file-directory-p home)
-             (not (file-symlink-p home)))
-    (delete-directory home t)))
+(defun magnus-migrate--discard-handoff (child owner)
+  "Remove CHILD's uncommitted handoff while exact OWNER remains."
+  (when (magnus-migrate--handoff-owner-p child owner)
+    (delete-directory (car owner) t)))
 
 ;;; Identity and transaction
 
@@ -466,8 +483,6 @@ permanently retired SOURCE."
              (message
               "Magnus: adopted %s's live terminal after a startup race: %s"
               (magnus-instance-name child) (error-message-string err)))
-         (setf (magnus-instance-buffer child) nil
-               (magnus-instance-status child) 'stopped)
          (condition-case save-error
              (magnus-persistence-save)
            (error
@@ -490,11 +505,11 @@ permanently retired SOURCE."
   child)
 
 (defun magnus-migrate--run
-    (source child source-memory trace-path &optional reservation-token)
+    (source child trace-path &optional reservation-token)
   "Execute one locked SOURCE to CHILD succession."
   (let* ((original-status (magnus-instance-status source))
          (source-runtime (magnus-migrate--runtime-snapshot source))
-         handoff-home committed (rollback-safe t))
+         handoff-owner commit-warning)
     (condition-case err
         (progn
           (message "Magnus: preserving %s's memory..."
@@ -502,43 +517,43 @@ permanently retired SOURCE."
           (magnus-migrate--freeze-source source source-runtime)
           ;; The agent could have updated memory while it was shutting down.
           ;; Resolve and validate the exact path again after the terminal dies.
-          (setq source-memory (magnus-migrate--source-memory source)
-                handoff-home
+          (setq handoff-owner
                 (magnus-migrate--prepare-handoff
-                 source child source-memory trace-path))
+                 source child (magnus-migrate--source-memory source) trace-path))
           (condition-case warning
-              (progn
-                (magnus-forget-replace-archived-instance
-                 source child
-                 :migration-token reservation-token)
-                (setq committed t))
+              (magnus-forget-replace-archived-instance
+               source child
+               :migration-token reservation-token
+               :commit-validator
+               (lambda ()
+                 (magnus-migrate--validate-handoff child handoff-owner)))
             (magnus-forget-committed
-             (setq committed t)
+             (setq commit-warning warning))))
+      ((error quit)
+       (let ((inhibit-quit t))
+         (condition-case cleanup
+             (magnus-migrate--discard-handoff child handoff-owner)
+           (error
+            (message "Magnus: handoff cleanup failed: %s"
+                     (error-message-string cleanup))))
+         (if (eq (car err) 'magnus-forget-rollback-incomplete)
              (message
-              "Magnus: replacement committed with a recovery warning: %s"
-              (error-message-string warning)))
-            (magnus-forget-rollback-incomplete
-             (setq rollback-safe nil)
-             (signal (car warning) (cdr warning))))
+              "Magnus: predecessor remains archived; recovery requires attention")
+           (magnus-migrate--restore-source source original-status))
+         (signal (car err) (cdr err)))))
+    ;; The durable swap has completed.  Startup failures can only leave the
+    ;; child stopped and retryable; they must never resurrect the predecessor.
+    (condition-case err
+        (progn
+          (when commit-warning
+            (message
+             "Magnus: replacement committed with a recovery warning: %s"
+             (error-message-string commit-warning)))
           (magnus-migrate--postcommit source child))
       ((error quit)
-       (if committed
-           (progn
-             (message "Magnus: migration committed with a late warning: %s"
-                      (error-message-string err))
-             child)
-         (let ((inhibit-quit t)
-               (safe-to-restore rollback-safe))
-           (condition-case cleanup
-               (magnus-migrate--discard-handoff child handoff-home)
-             (error
-              (message "Magnus: handoff cleanup failed: %s"
-                       (error-message-string cleanup))))
-           (if safe-to-restore
-               (magnus-migrate--restore-source source original-status)
-             (message
-              "Magnus: predecessor remains archived; recovery requires attention"))
-           (signal (car err) (cdr err))))))))
+       (message "Magnus: migration committed with a late warning: %s"
+                (error-message-string err))
+       child))))
 
 ;;;###autoload
 (cl-defun magnus-migrate (source &key provider)
@@ -550,8 +565,7 @@ required handoff; an exact native trace path is included only when available."
   (setq source (magnus-migrate--validate-source source)
         provider (magnus-migrate--require-destination
                   (or provider (magnus-migrate--default-provider source))))
-  (let ((source-memory (magnus-migrate--source-memory source))
-        (trace-path (magnus-migrate--safe-trace source)))
+  (let ((trace-path (magnus-migrate--safe-trace source)))
     (when (and (called-interactively-p 'interactive)
                (not (yes-or-no-p
                      (format
@@ -562,8 +576,7 @@ required handoff; an exact native trace path is included only when available."
                       (magnus-instance-name source)))))
       (user-error "Migration cancelled"))
     (let* ((source-id (magnus-instance-id source))
-           (reservation-token (make-symbol "magnus-migration-replacement"))
-           (reservation (vector source-id nil reservation-token nil)))
+           (reservation (list nil)))
       (when (gethash source-id magnus-migrate--active)
         (user-error "Agent %s is already migrating"
                     (magnus-instance-name source)))
@@ -574,10 +587,10 @@ required handoff; an exact native trace path is included only when available."
                   (magnus-instance-directory source)
                   (magnus-migrate--fresh-name source)
                   provider source-id)))
-            (aset reservation 1 (magnus-instance-id child))
+            (setcar reservation child)
             (magnus-migrate--validate-source source)
             (magnus-migrate--run
-             source child source-memory trace-path reservation-token))
+             source child trace-path reservation))
         (remhash source-id magnus-migrate--active)))))
 
 (provide 'magnus-migrate)

@@ -162,6 +162,10 @@ layout representation, which differs between supported Transient releases."
   (should
    (magnus-test-transient--suffix-runs-command-p
     'magnus-migrate-menu "RET" 'magnus-transient-migrate))
+  (should (equal (oref (magnus-test-transient--suffix-object
+                        'magnus-migrate-menu 'magnus-transient-migrate)
+                       description)
+                 "Continue its work and permanently retire predecessor"))
   (should
    (magnus-test-transient--suffix-runs-command-p
     'magnus-dispatch "K" 'magnus-status-forget-archived))
@@ -211,24 +215,22 @@ layout representation, which differs between supported Transient releases."
            :id "source" :name "swift-wolf" :directory "/project"
            :provider 'claude :status 'running))
          (magnus-instances (list source))
+         (magnus-provider--registry
+          (copy-hash-table magnus-provider--registry))
          (magnus-transient--migration-context
-          (list :instance source :id "source" :name "swift-wolf"
-                :provider 'claude))
-         migrated refreshed)
+          (list :instance source :id "source"))
+         migrated)
+    (magnus-provider-register
+     'codex (magnus-test-transient--migration-operations))
     (cl-letf (((symbol-function 'transient-args)
                (lambda (_prefix) nil))
               ((symbol-function 'yes-or-no-p) (lambda (_prompt) t))
-              ((symbol-function 'magnus-transient--migration-default-provider)
-               (lambda (&optional _source) 'codex))
               ((symbol-function 'magnus-migrate)
                (lambda (&rest arguments) (setq migrated arguments)))
               ((symbol-function 'magnus-status-refresh)
-               (lambda () (setq refreshed t))))
+               (lambda () (ert-fail "Migration already refreshes status"))))
       (magnus-transient-migrate))
-    (should
-     (equal migrated
-            (list source :provider 'codex)))
-    (should refreshed)
+    (should (equal migrated (list source :provider 'codex)))
     (should-not magnus-transient--migration-context)))
 
 (ert-deftest magnus-transient-migration-rejects-a-replaced-source-object ()
@@ -265,6 +267,7 @@ layout representation, which differs between supported Transient releases."
          (magnus-instance--create
           :id "gemini" :name "bright-owl" :directory "/project"
           :provider 'gemini-fixture :status 'running))
+        (magnus-transient--migration-context nil)
         opened)
     (cl-letf (((symbol-function 'magnus-status--get-instance-at-point)
                (lambda () source))
@@ -275,7 +278,9 @@ layout representation, which differs between supported Transient releases."
               ((symbol-function 'transient-setup)
                (lambda (&rest _) (setq opened t))))
       (magnus-migrate-dispatch)
-      (should opened))))
+      (should opened)
+      (should (equal magnus-transient--migration-context
+                     (list :instance source :id "gemini"))))))
 
 (ert-deftest magnus-transient-migration-provider-choices-are-dynamic ()
   (let ((magnus-provider--registry
@@ -285,12 +290,7 @@ layout representation, which differs between supported Transient releases."
      (magnus-test-transient--migration-operations))
     (should (member "gemini-fixture"
                     (magnus-transient--migration-provider-choices)))
-    ;; Migration asks only for the ordinary lifecycle; no migration-specific
-    ;; export, birth, receipt, or session operation exists.
-    (should-not
-     (assq 'migration-export
-           (gethash 'gemini-fixture magnus-provider--registry)))
-    (should (eq (magnus-transient--migration-default-provider
+    (should (eq (magnus-migrate--default-provider
                  (magnus-instance--create
                   :id "gemini" :name "bright-owl" :directory "/project"
                   :provider 'gemini-fixture :status 'stopped))

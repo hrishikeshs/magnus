@@ -117,6 +117,16 @@ deliberately point into a shared directory."
   "Return non-nil when VALUE is a nonempty string."
   (and (stringp value) (not (string-empty-p value))))
 
+(defun magnus-persistence--validated-predecessor (instance)
+  "Return INSTANCE's valid non-self predecessor, or nil."
+  (let ((id (magnus-instance-id instance))
+        (predecessor (magnus-instance-effective-predecessor-id instance)))
+    (unless (or (null predecessor)
+                (and (magnus-instances-valid-id-p predecessor)
+                     (not (equal predecessor id))))
+      (error "Invalid Magnus predecessor %S for %s" predecessor id))
+    predecessor))
+
 (defun magnus-persistence--deserialize-record (record index)
   "Validate and deserialize RECORD at one-based INDEX."
   (unless (and (proper-list-p record) (zerop (% (length record) 2)))
@@ -156,13 +166,7 @@ deliberately point into a shared directory."
     (unless (magnus-persistence--timestamp-p
              (magnus-instance-purged-at instance))
       (error "Invalid Magnus state record %d: invalid archive timestamp" index))
-    (let ((predecessor
-           (magnus-instance-effective-predecessor-id instance)))
-      (unless (or (null predecessor)
-                  (magnus-instances-valid-id-p predecessor))
-        (error "Invalid Magnus state record %d: invalid predecessor" index))
-      (when (equal predecessor (magnus-instance-id instance))
-        (error "Invalid Magnus state record %d: self-predecessor" index)))
+    (magnus-persistence--validated-predecessor instance)
     instance))
 
 (defun magnus-persistence--validate-live-ancestry (instances)
@@ -172,10 +176,15 @@ instance, and one parent ID can name at most one loaded successor."
   (let ((by-id (make-hash-table :test #'equal))
         (claimed-parents (make-hash-table :test #'equal)))
     (dolist (instance instances)
-      (puthash (magnus-instance-id instance) instance by-id))
+      (let ((id (magnus-instance-id instance)))
+        (unless (magnus-instances-valid-id-p id)
+          (error "Invalid Magnus live instance ID: %S" id))
+        (when (gethash id by-id)
+          (error "Invalid Magnus state: duplicate live ID %s" id))
+        (puthash id instance by-id)))
     (dolist (instance instances)
       (when-let ((parent-id
-                  (magnus-instance-effective-predecessor-id instance)))
+                  (magnus-persistence--validated-predecessor instance)))
         (when (gethash parent-id by-id)
           (error
            "Invalid Magnus state: predecessor %s is still a loaded agent"
@@ -191,17 +200,11 @@ instance, and one parent ID can name at most one loaded successor."
   "Validate and deserialize all records in STATE without changing the registry."
   (unless (proper-list-p state)
     (error "Invalid Magnus state: expected a list of records"))
-  (let ((seen-ids (make-hash-table :test #'equal))
-        (index 0)
+  (let ((index 0)
         instances)
     (dolist (record state)
-      (let* ((instance (magnus-persistence--deserialize-record
-                        record (cl-incf index)))
-             (id (magnus-instance-id instance)))
-        (when (gethash id seen-ids)
-          (error "Invalid Magnus state record %d: duplicate id %s" index id))
-        (puthash id t seen-ids)
-        (push instance instances)))
+      (push (magnus-persistence--deserialize-record record (cl-incf index))
+            instances))
     (magnus-persistence--validate-live-ancestry (nreverse instances))))
 
 (defun magnus-persistence--read-state ()
