@@ -33,6 +33,8 @@
   "Create a Codex agent in the selected status row's project." t)
 (autoload 'magnus-transient-create-agy "magnus-transient"
   "Create an Antigravity agent in the selected status row's project." t)
+(autoload 'magnus-migrate-dispatch "magnus-transient"
+  "Migrate the selected agent into a fresh identity." t)
 (declare-function magnus-review-ui-open "magnus-review-ui")
 (declare-function magnus-review-controller-candidate-round
                   "magnus-review-controller" (review))
@@ -273,6 +275,7 @@ truthful.  CALLBACK is accepted for ElDoc's documentation-function protocol."
                    (format
                     (concat
                      "%s (archived) — "
+                     "\\[magnus-migrate-dispatch] migrate · "
                      "\\[magnus-status-resurrect-purged] resurrect · "
                      "\\[magnus-status-forget-archived] forget permanently · "
                      "\\[magnus-dispatch] all actions")
@@ -281,6 +284,7 @@ truthful.  CALLBACK is accepted for ElDoc's documentation-function protocol."
                   (concat
                    "%s — \\[magnus-status-visit] visit · "
                    "\\[magnus-status-send-message] message · "
+                   "\\[magnus-migrate-dispatch] migrate · "
                    "\\[magnus-review-request-dispatch] request review · "
                    "\\[magnus-status-trace] thinking trace · "
                    "\\[magnus-dispatch] all actions")
@@ -339,6 +343,7 @@ user to its actions instead."
     (define-key map (kbd "c") #'magnus-status-create)
     (define-key map (kbd "X") #'magnus-transient-create-codex)
     (define-key map (kbd "G") #'magnus-transient-create-agy)
+    (define-key map (kbd "M") #'magnus-migrate-dispatch)
     (define-key map (kbd "k") #'magnus-status-archive)
     (define-key map (kbd "K") #'magnus-status-forget-archived)
     (define-key map (kbd "R") #'magnus-status-resurrect-purged)

@@ -463,13 +463,14 @@ ARGUMENTS are passed to `magnus-review--create'."
         (should
          (equal
           (substring-no-properties (magnus-status--context-hint nil))
-          (concat "quick-wren — RET visit · m message · v request review · "
+          (concat "quick-wren — RET visit · m message · M migrate · "
+                  "v request review · "
                   "t thinking trace · ? all actions")))
         (forward-line 1)
         (should
          (equal
           (substring-no-properties (magnus-status--context-hint nil))
-          (concat "wise-deer (archived) — R resurrect · "
+          (concat "wise-deer (archived) — M migrate · R resurrect · "
                   "K forget permanently · ? all actions")))
         (forward-line 1)
         (should

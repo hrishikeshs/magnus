@@ -145,8 +145,10 @@ the shipped ability to customize `magnus-claude-executable' with extra flags."
            (append (cons program (cdr prefix)) arguments))))
 
 (defun magnus-process--claude-command-with-onboarding
-    (instance arguments &optional summon-context)
+    (instance arguments &optional summon-context initial-message)
   "Return Claude command for INSTANCE, ARGUMENTS, and SUMMON-CONTEXT.
+INITIAL-MESSAGE, when non-nil, follows the ordinary Magnus onboarding in the
+same first provider turn.
 The complete current onboarding is the final positional argument, making it
 Claude's first turn for a new session and first new turn after resumed history.
 Flatten line breaks before shell quoting so vterm launches one physical command
@@ -157,7 +159,11 @@ without an intermediate interactive shell composer."
           (list
            (replace-regexp-in-string
             "[\n\r]+" " "
-            (magnus-process--onboarding-message instance summon-context))))))
+            (concat
+             (magnus-process--onboarding-message instance summon-context)
+             (when initial-message
+               (concat "\n\nInitial task from the user:\n"
+                       initial-message))))))))
 
 (defun magnus-process--fresh-claude-session-id ()
   "Return a fresh UUID v4 candidate for one interactive Claude launch."
@@ -315,7 +321,7 @@ INITIAL-MESSAGE is passed to external providers when non-nil."
            (if initial-message
                (magnus-provider-call candidate 'start initial-message)
              (magnus-provider-call candidate 'start))
-         (magnus-process--spawn candidate))))))
+         (magnus-process--spawn candidate initial-message))))))
 
 (defun magnus-process-create-codex (&optional directory name initial-message)
   "Create an opt-in Codex instance in DIRECTORY with NAME.
@@ -374,15 +380,17 @@ final step before committing the launch."
         (magnus-process--discard-created-runtime
          instance nil (and buffer (cons buffer owner-process)))))))
 
-(defun magnus-process--spawn (instance)
-  "Spawn a fresh Claude Code process for INSTANCE with an explicit session ID."
+(defun magnus-process--spawn (instance &optional initial-message)
+  "Spawn a fresh Claude Code process for INSTANCE with an explicit session ID.
+INITIAL-MESSAGE, when non-nil, is appended to the first-turn onboarding."
   (let* ((directory (magnus-instance-directory instance))
          (candidate-session-id (magnus-process--fresh-claude-session-id))
          (command
           (magnus-process--claude-command-with-onboarding
            instance
            (list "--session-id" candidate-session-id)
-           magnus--summon-context)))
+           magnus--summon-context
+           initial-message)))
     (magnus-process--spawn-local
      instance command
      (lambda (buffer owner-process)
@@ -624,10 +632,11 @@ If FORCE is non-nil, forcefully terminate."
     (magnus-process--stop-local instance force)
     (magnus-instances-update instance :status 'stopped :buffer nil)))
 
-(defun magnus-process-archive (instance)
+(defun magnus-process-archive (instance &optional skip-expertise-index)
   "Archive INSTANCE: stop its process but keep it in the registry.
 The session ID is preserved so the agent can be resurrected later
-  via `magnus-process-resurrect-purged'."
+via `magnus-process-resurrect-purged'.  When SKIP-EXPERTISE-INDEX is non-nil,
+omit queueing the background expertise indexing job."
   (if (magnus-provider-external-p instance)
       (magnus-provider-call instance 'stop)
     (magnus-process--stop-local instance))
@@ -640,7 +649,8 @@ The session ID is preserved so the agent can be resurrected later
   (magnus-coord-unregister-agent
    (magnus-instance-directory instance) instance)
   ;; Index expertise tags asynchronously for every provider.
-  (magnus--agents-index-update instance))
+  (unless skip-expertise-index
+    (magnus--agents-index-update instance)))
 
 (defun magnus-process-resurrect-purged (instance)
   "Resurrect purged INSTANCE by transparently resuming its provider session.

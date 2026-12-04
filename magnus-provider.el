@@ -26,6 +26,12 @@
 Each entry has the form (OPERATION . FUNCTION)."
   (puthash provider operations magnus-provider--registry))
 
+(defun magnus-provider-registered-providers ()
+  "Return loaded provider symbols in deterministic order."
+  (sort (cl-remove-if-not
+         #'symbolp (hash-table-keys magnus-provider--registry))
+        #'string<))
+
 (defun magnus-provider--load (provider)
   "Load PROVIDER's optional implementation when available."
   (unless (or (eq provider 'claude)
