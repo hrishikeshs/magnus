@@ -97,17 +97,10 @@
   (magnus-forget-record-directory-for
    (magnus-instance-directory instance) (magnus-instance-id instance)))
 
-(defun magnus-forget-read-record (directory instance-id)
-  "Read and validate INSTANCE-ID's forgotten record for DIRECTORY.
-Signal when the record is missing, unsafe, corrupt, or belongs to another
-identity.  This is a read-only history boundary; callers rendering optional
-context should catch errors and degrade gracefully."
-  (let* ((root (directory-file-name
-                (expand-file-name magnus-forgotten-agents-directory)))
-         (project-directory
-          (magnus-forget--project-record-directory directory))
-         (record-directory
-          (magnus-forget-record-directory-for directory instance-id))
+(defun magnus-forget--read-record-at (root project-directory instance-id)
+  "Read and validate INSTANCE-ID's forgotten record under PROJECT-DIRECTORY.
+ROOT is the validated `magnus-forgotten-agents-directory'."
+  (let* ((record-directory (expand-file-name instance-id project-directory))
          (record-file (expand-file-name "record.el" record-directory))
          record)
     (when (or (file-symlink-p root)
@@ -141,6 +134,56 @@ context should catch errors and degrade gracefully."
         (error "Forgotten-agent record identity mismatch for %s" instance-id))
       (plist-put (copy-sequence record) :instance instance))))
 
+(defun magnus-forget-read-record (directory instance-id)
+  "Read and validate INSTANCE-ID's forgotten record for DIRECTORY.
+Signal when the record is missing, unsafe, corrupt, or belongs to another
+identity.  This is a read-only history boundary; callers rendering optional
+context should catch errors and degrade gracefully."
+  (let ((root (directory-file-name
+               (expand-file-name magnus-forgotten-agents-directory)))
+        (project-directory
+         (magnus-forget--project-record-directory directory)))
+    (unless (magnus-instances-valid-id-p instance-id)
+      (user-error "Invalid Magnus instance ID for graveyard path: %S"
+                  instance-id))
+    (magnus-forget--read-record-at root project-directory instance-id)))
+
+(defun magnus-forget--read-predecessor-record (directory instance-id)
+  "Read forgotten predecessor INSTANCE-ID, preferring DIRECTORY's bucket.
+If the successor moved to another project via `magnus-process-chdir', locate
+INSTANCE-ID in its original project bucket under
+`magnus-forgotten-agents-directory'."
+  (unless (magnus-instances-valid-id-p instance-id)
+    (user-error "Invalid Magnus instance ID for graveyard path: %S"
+                instance-id))
+  (let* ((root (directory-file-name
+                (expand-file-name magnus-forgotten-agents-directory)))
+         (preferred (magnus-forget--project-record-directory directory))
+         (preferred-record (expand-file-name instance-id preferred)))
+    (cond
+     ((or (file-symlink-p root)
+          (file-symlink-p preferred)
+          (magnus-forget--path-exists-p preferred-record))
+      (magnus-forget--read-record-at root preferred instance-id))
+     ((file-directory-p root)
+      (let (found)
+        (dolist (entry (directory-files root nil "\\`[^.]" t))
+          (unless found
+            (let* ((candidate-project (expand-file-name entry root))
+                   (candidate-record
+                    (expand-file-name instance-id candidate-project)))
+              (when (and (not (file-symlink-p candidate-project))
+                         (file-directory-p candidate-project)
+                         (magnus-forget--path-exists-p candidate-record))
+                (setq found
+                      (magnus-forget--read-record-at
+                       root candidate-project instance-id))))))
+        (or found
+            (error "Forgotten-agent record is unavailable for %s"
+                   instance-id))))
+     (t
+      (error "Forgotten-agent record is unavailable for %s" instance-id)))))
+
 (defun magnus-forget-predecessor-summary (instance)
   "Return INSTANCE's immediate forgotten predecessor summary, or nil."
   (unless (magnus-instance-p instance)
@@ -148,7 +191,7 @@ context should catch errors and degrade gracefully."
   (when-let ((predecessor-id
               (magnus-instance-effective-predecessor-id instance)))
     (let* ((record
-            (magnus-forget-read-record
+            (magnus-forget--read-predecessor-record
              (magnus-instance-directory instance) predecessor-id))
            (predecessor (plist-get record :instance)))
       (list :id predecessor-id
@@ -194,10 +237,12 @@ ordinary permanent-forget transaction.  Signal on a missing record or cycle."
       (when (gethash current seen)
         (error "Forgotten-agent predecessor cycle at %s" current))
       (puthash current t seen)
-      (let* ((record (magnus-forget-read-record directory current))
+      (let* ((record
+              (magnus-forget--read-predecessor-record directory current))
              (predecessor (plist-get record :instance)))
         (push predecessor lineage)
-        (setq current
+        (setq directory (magnus-instance-directory predecessor)
+              current
               (magnus-instance-effective-predecessor-id predecessor))))
     (nreverse lineage)))
 

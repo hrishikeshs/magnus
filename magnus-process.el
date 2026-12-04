@@ -470,11 +470,22 @@ Path is <directory>/.claude/agents/<name>/busy."
 (defconst magnus-process--handoff-size-limit (* 32 1024)
   "Maximum bytes accepted from a pending first-turn handoff.")
 
+(defun magnus-process--own-memory-ready-p (instance)
+  "Return non-nil when INSTANCE has its own safe, non-empty `memory.md'."
+  (let ((memory (magnus-onboarding-memory-path instance)))
+    (and (file-regular-p memory)
+         (not (file-symlink-p memory))
+         (file-readable-p memory)
+         (> (or (file-attribute-size (file-attributes memory)) 0) 0))))
+
 (defun magnus-process--handoff-message (instance)
-  "Return INSTANCE's safe durable handoff message, or nil."
+  "Return INSTANCE's safe durable handoff message, or nil.
+Once a successor has established its own non-empty `memory.md', its initial
+migration handoff is no longer required for sessionless restarts."
   (let ((file (magnus-onboarding-handoff-path instance))
         (memory (magnus-onboarding-predecessor-memory-path instance)))
-    (when (magnus-instance-effective-predecessor-id instance)
+    (when (and (magnus-instance-effective-predecessor-id instance)
+               (not (magnus-process--own-memory-ready-p instance)))
       (magnus-onboarding-validate-agent-home instance)
       (unless (and (file-regular-p memory)
                    (not (file-symlink-p memory))
@@ -1158,6 +1169,12 @@ owned until the new runtime is live.  If setup fails, restore the instance and
 both roots' coordination ownership coherently; the old runtime remains
 stopped so callers can retry or explicitly resurrect it."
   (magnus-process--ensure-changeable-lifecycle instance "change its project")
+  (when (and (magnus-instance-effective-predecessor-id instance)
+             (null (magnus-instance-session-id instance))
+             (not (magnus-process--own-memory-ready-p instance)))
+    (user-error
+     "Start %s first so it receives its migration handoff before changing its project"
+     (magnus-instance-name instance)))
   (let* ((old-dir (directory-file-name
                    (expand-file-name (magnus-instance-directory instance))))
          (new-dir (directory-file-name (expand-file-name directory)))

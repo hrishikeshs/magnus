@@ -37,6 +37,14 @@
   :type 'number
   :group 'magnus)
 
+(defcustom magnus-migrate-default-provider nil
+  "Optional preferred destination provider for `magnus-migrate'.
+When non-nil and available as an ordinary interactive provider, Magnus
+preselects it unless it matches the source agent's provider."
+  :type '(choice (const :tag "Automatic" nil)
+                 (symbol :tag "Provider symbol (e.g. codex, agy)"))
+  :group 'magnus)
+
 (defconst magnus-migrate--interactive-operations
   '(start running-p send stop resume switch-to)
   "Ordinary lifecycle operations required from an external destination.")
@@ -94,6 +102,7 @@
   ;; has created the first Codex instance.  Third-party adapters participate
   ;; once their normal provider library has registered itself.
   (require 'magnus-provider-codex nil t)
+  (require 'magnus-provider-agy nil t)
   (let ((providers
          (cl-remove-if-not
           #'magnus-migrate--interactive-provider-p
@@ -114,13 +123,19 @@
   "Return a deterministic ordinary destination provider for SOURCE."
   (let* ((source-provider (or (magnus-instance-provider source) 'claude))
          (providers (magnus-migrate-destination-providers)))
-    (if (eq source-provider 'claude)
-        (or (and (memq 'codex providers) 'codex)
-            (cl-find-if (lambda (provider) (not (eq provider 'claude)))
-                        providers)
-            'claude)
+    (cond
+     ((and magnus-migrate-default-provider
+           (not (eq magnus-migrate-default-provider source-provider))
+           (memq magnus-migrate-default-provider providers))
+      magnus-migrate-default-provider)
+     ((eq source-provider 'claude)
+      (or (and (memq 'codex providers) 'codex)
+          (cl-find-if (lambda (provider) (not (eq provider 'claude)))
+                      providers)
+          'claude))
+     (t
       ;; Claude is Magnus's built-in ordinary provider and always available.
-      'claude)))
+      'claude))))
 
 (defun magnus-migrate--source-memory (source)
   "Return SOURCE's safe, nonempty first-person memory path."
@@ -300,6 +315,7 @@ Trace discovery is optional and may never prevent migration."
   (pcase provider
     ('claude "Claude Code")
     ('codex "Codex")
+    ('agy "Antigravity")
     (_ (capitalize
         (replace-regexp-in-string "[-_]" " " (symbol-name provider))))))
 
@@ -515,9 +531,10 @@ permanently retired SOURCE."
           (message "Magnus: preserving %s's memory..."
                    (magnus-instance-name source))
           (magnus-migrate--freeze-source source source-runtime)
-          ;; The agent could have updated memory while it was shutting down.
-          ;; Resolve and validate the exact path again after the terminal dies.
-          (setq handoff-owner
+          ;; The agent could have updated memory or finished capturing its
+          ;; session trace while shutting down.  Resolve both after shutdown.
+          (setq trace-path (or (magnus-migrate--safe-trace source) trace-path)
+                handoff-owner
                 (magnus-migrate--prepare-handoff
                  source child (magnus-migrate--source-memory source) trace-path))
           (condition-case warning

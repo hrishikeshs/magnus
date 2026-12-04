@@ -372,5 +372,101 @@
       (should (magnus-migrate--claim-replacement source child token))
       (should-not (magnus-migrate--claim-replacement source child token)))))
 
+(ert-deftest magnus-migrate-resolves-trace-captured-during-freeze ()
+  (magnus-test-migrate--isolated
+    (let* ((root (make-temp-file "magnus-migrate-late-trace-" t))
+           (graveyard (make-temp-file "magnus-migrate-late-grave-" t))
+           (magnus-forgotten-agents-directory graveyard)
+           (source (magnus-test-migrate--source root nil 'codex nil 'stopped))
+           (child (magnus-test-migrate--child source))
+           (token (list child))
+           (trace (expand-file-name "late-trace.jsonl" root))
+           (trace-ready nil))
+      (setq magnus-instances (list source))
+      (puthash (magnus-instance-id source) token magnus-migrate--active)
+      (unwind-protect
+          (progn
+            (magnus-test-migrate--write-memory source "Memory before freeze.\n")
+            (with-temp-file trace (insert "{}\n"))
+            (cl-letf (((symbol-function 'magnus-migrate--runtime-snapshot)
+                       (lambda (_instance) nil))
+                      ((symbol-function 'magnus-migrate--freeze-source)
+                       (lambda (inst _runtime)
+                         (magnus-process--publish-archived inst)
+                         (setq trace-ready t)))
+                      ((symbol-function 'magnus-migrate--safe-trace)
+                       (lambda (_inst) (and trace-ready trace)))
+                      ((symbol-function 'magnus-persistence-save) #'ignore)
+                      ((symbol-function 'magnus-coord-register-agent) #'ignore)
+                      ((symbol-function 'magnus-coord-unregister-agent) #'ignore)
+                      ((symbol-function 'magnus-coord-reconcile) #'ignore)
+                      ((symbol-function 'magnus-process-start-fresh) #'ignore))
+              (should (eq (magnus-migrate--run source child nil token) child))
+              (with-temp-buffer
+                (insert-file-contents (magnus-onboarding-handoff-path child))
+                (should (string-search trace (buffer-string))))))
+        (delete-directory root t)
+        (delete-directory graveyard t)))))
+
+(ert-deftest magnus-migrate-handoff-retires-after-successor-writes-memory ()
+  (magnus-test-migrate--isolated
+    (let* ((root (make-temp-file "magnus-migrate-own-mem-" t))
+           (source (magnus-test-migrate--source root))
+           (child (magnus-test-migrate--child source)))
+      (unwind-protect
+          (progn
+            (make-directory (magnus-onboarding-agent-home child) t)
+            ;; Before writing own memory, missing handoff artifacts must fail.
+            (should-error (magnus-process--handoff-message child))
+            ;; Once successor establishes its own non-empty memory.md, handoff
+            ;; is no longer required for sessionless restarts.
+            (magnus-test-migrate--write-memory child "My own successor memory.\n")
+            (should-not (magnus-process--handoff-message child)))
+        (delete-directory root t)))))
+
+(ert-deftest magnus-migrate-chdir-guards-unstarted-handoff-and-keeps-lineage ()
+  (magnus-test-migrate--isolated
+    (let* ((root-a (make-temp-file "magnus-migrate-chdir-a-" t))
+           (root-b (make-temp-file "magnus-migrate-chdir-b-" t))
+           (graveyard (make-temp-file "magnus-migrate-chdir-grave-" t))
+           (magnus-forgotten-agents-directory graveyard)
+           (source (magnus-test-migrate--source root-a nil 'claude nil 'purged))
+           (child (magnus-test-migrate--child source))
+           (token (list child)))
+      (setq magnus-instances (list source))
+      (puthash (magnus-instance-id source) token magnus-migrate--active)
+      (unwind-protect
+          (progn
+            (magnus-test-migrate--write-memory source "Original project memory.\n")
+            (cl-letf (((symbol-function 'magnus-persistence-save) #'ignore)
+                      ((symbol-function 'magnus-coord-register-agent) #'ignore)
+                      ((symbol-function 'magnus-coord-unregister-agent) #'ignore)
+                      ((symbol-function 'magnus-coord-reconcile) #'ignore)
+                      ((symbol-function 'magnus-process-start-fresh) #'ignore))
+              (magnus-migrate--run source child nil token))
+            ;; Unstarted successor without session or own memory cannot chdir yet.
+            (should-error (magnus-process-chdir child root-b) :type 'user-error)
+            ;; After moving to root-b later, predecessor lineage remains resolvable.
+            (setf (magnus-instance-directory child) root-b)
+            (let ((lineage (magnus-forget-predecessor-lineage child))
+                  (summary (magnus-forget-predecessor-summary child)))
+              (should (= (length lineage) 1))
+              (should (equal (magnus-instance-id (car lineage))
+                             (magnus-instance-id source)))
+              (should (equal (plist-get summary :id)
+                             (magnus-instance-id source)))))
+        (delete-directory root-a t)
+        (delete-directory root-b t)
+        (delete-directory graveyard t)))))
+
+(ert-deftest magnus-migrate-default-provider-honors-customization ()
+  (magnus-test-migrate--isolated
+    (let* ((source (magnus-test-migrate--source
+                    temporary-file-directory nil 'codex))
+           (magnus-migrate-default-provider 'agy))
+      (magnus-provider-register
+       'agy (magnus-test-migrate--ordinary-operations))
+      (should (eq (magnus-migrate--default-provider source) 'agy)))))
+
 (provide 'magnus-migrate-tests)
 ;;; magnus-migrate-tests.el ends here

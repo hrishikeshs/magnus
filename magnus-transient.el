@@ -264,9 +264,9 @@ review actions."
          (format
           (concat "Continue %s's work with a fresh %s agent? "
                   "%s will be permanently retired and cannot be resumed. ")
-          name provider name))
-        (progn
-          (magnus-migrate source :provider provider)
+          name (magnus-migrate--provider-label provider) name))
+        (unwind-protect
+            (magnus-migrate source :provider provider)
           (setq magnus-transient--migration-context nil))
       (setq magnus-transient--migration-context nil)
       (message "Migration cancelled"))))
