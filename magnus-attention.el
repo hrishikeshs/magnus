@@ -410,10 +410,6 @@ Sends `y' which maps to confirm:yes in all CC prompt formats."
 
 ;;; Hooks
 
-(defun magnus-attention--on-instance-kill (instance)
-  "Handle INSTANCE being killed."
-  (magnus-attention-release instance))
-
 (defun magnus-attention--on-instances-empty ()
   "Stop attention monitoring when all instances are removed."
   (when (null (magnus-instances-list))

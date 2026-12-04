@@ -486,29 +486,6 @@ summon context when the agent was brought back by another agent."
                         prev-session))))
     (magnus-onboarding-prompt instance prev-trace summon-context)))
 
-(defun magnus-process--onboarding-returning
-    (name prev-trace summon-context &optional instance)
-  "Generate onboarding for a returning agent NAME.
-PREV-TRACE is the path to the previous session trace, or nil.
-SUMMON-CONTEXT is a plist with :sender and :reason, or nil.
-INSTANCE is accepted for internal callers; legacy callers are resolved by NAME."
-  (let ((candidate (or instance (magnus-instances-get-by-name name))))
-    (if candidate
-        (magnus-onboarding-build
-         (magnus-instance-id candidate) name
-         :directory (magnus-instance-directory candidate)
-         :provider (magnus-instance-provider candidate)
-         :returning t
-         :previous-trace prev-trace
-         :summon-context summon-context)
-      (magnus-onboarding-build
-       nil name
-       :directory default-directory
-       :provider 'claude
-       :returning t
-       :previous-trace prev-trace
-       :summon-context summon-context))))
-
 (defun magnus-process--onboarding-new (name summon-context &optional instance)
   "Generate onboarding for a new agent NAME.
 SUMMON-CONTEXT is a plist with :sender and :reason, or nil.

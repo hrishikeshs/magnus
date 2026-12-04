@@ -101,13 +101,6 @@ version marker are automatically regenerated.")
   :type 'boolean
   :group 'magnus)
 
-(defcustom magnus-coord-skill-file ".claude/skills/coordinate/SKILL.md"
-  "Legacy coordination skill path, relative to the project.
-Magnus no longer creates or uses this file during normal coordination setup.
-The option remains for callers of `magnus-coord-ensure-skill'."
-  :type 'string
-  :group 'magnus)
-
 (defcustom magnus-coord-reminder-interval 600
   "Seconds between coordination file reminders to agents.
 Set to nil to disable.  Default is 600 (10 minutes)."
@@ -1799,69 +1792,6 @@ messages, or unrelated changes.
 <!-- magnus-instructions-version: %d -->
 " instructions journal journal magnus-coord--instructions-version)))
 
-;;; Legacy explicit coordination skill API
-
-(defun magnus-coord-skill-path (directory)
-  "Return the legacy coordination skill path for DIRECTORY."
-  (expand-file-name magnus-coord-skill-file directory))
-
-(defun magnus-coord-ensure-skill (directory)
-  "Explicitly ensure the legacy coordination skill exists in DIRECTORY.
-This compatibility entry point is never called by Magnus's normal setup or
-onboarding workflow."
-  (let ((file (magnus-coord-skill-path directory)))
-    (unless (file-exists-p file)
-      (magnus-coord--create-skill file directory))
-    file))
-
-(defun magnus-coord--create-skill (file &optional directory)
-  "Create legacy coordination skill FILE for DIRECTORY."
-  (let ((parent (file-name-directory file)))
-    (unless (file-exists-p parent)
-      (make-directory parent t)))
-  (with-temp-file file
-    (insert (magnus-coord--skill-content directory))))
-
-(defun magnus-coord--skill-content (&optional directory)
-  "Return legacy coordination skill content for DIRECTORY."
-  (format "# Coordination Check-in
-
-When you run /coordinate, perform these steps in order:
-
-## Steps
-
-1. **Read the coordination file**: Open and read `%s` completely.
-2. **Review active work**: Check the Active Work table. Note which agents are working on what files.
-3. **Identify conflicts**: Compare your planned work against the table. Flag any file overlaps.
-4. **Announce your claims**: Update the Active Work table with your row:
-   - Your agent name
-   - The area you are working on
-   - Status: `in-progress`
-   - Files you will touch (comma-separated)
-5. **Log your check-in**: Insert a message at the top of the Log section,
-   immediately below its comments and blank preamble:
-   ```
-   [HH:MM] your-name: Checked in. Working on <area>. Files: <list>.
-   ```
-6. **Resolve conflicts**: If you found conflicts in step 3, @mention the conflicting agent in the Log section and wait for acknowledgment before proceeding.
-
-## After Completing a Task
-
-1. Update your Active Work row: change status to `done` or remove it.
-2. Log completion: `[HH:MM] your-name: Completed <task>. Files released: <list>.`
-3. **Debrief**: Add anything you learned to the Discoveries section — gotchas, patterns, API quirks, things that surprised you. Your teammates will thank you.
-4. If you made architectural decisions, add them to the Decisions section.
-5. **Commit with context**: When committing, write a message that captures the *why* — what you learned, trade-offs you considered, gotchas you hit. This is the permanent record of your work.
-
-## Important
-
-- Always use the current time (HH:MM format) in log entries.
-- Keep the Log newest-first; never append new entries at the bottom.
-- Never modify another agent's Active Work row.
-- If you are blocked by another agent, @mention them — they will be notified automatically.
-- Read the Discoveries section when you check in — other agents may have learned something that helps you.
-" (magnus-coord-display-file (or directory default-directory))))
-
 ;;; Parsing coordination file
 
 (defun magnus-coord--parsed-state (directory)
@@ -2165,44 +2095,11 @@ project is reported without preventing healthy siblings from refreshing."
 
 ;;; Display
 
-(defun magnus-coord-format-active (parsed)
-  "Format the :active entries from PARSED for display."
-  (let ((active (plist-get parsed :active)))
-    (if active
-        (mapconcat
-         (lambda (entry)
-           (format "  %s: %s [%s]"
-                   (propertize (plist-get entry :agent) 'face 'magnus-status-instance-name)
-                   (plist-get entry :area)
-                   (propertize (plist-get entry :status)
-                              'face (if (string= (plist-get entry :status) "in-progress")
-                                       'magnus-status-running
-                                     'magnus-status-instance-dir))))
-         active
-         "\n")
-      (propertize "  No active work" 'face 'magnus-status-empty-hint))))
-
 (defun magnus-coord-recent-log (entries limit)
   "Return the most recent LIMIT chronological log ENTRIES.
 The returned entries retain chronological order."
   (let ((drop (- (length entries) (max 0 limit))))
     (if (> drop 0) (nthcdr drop entries) entries)))
-
-(defun magnus-coord-format-log (parsed &optional limit)
-  "Format the :log entries from PARSED for display.
-Show at most LIMIT entries (default 5)."
-  (let* ((log (plist-get parsed :log))
-         (entries (if limit (magnus-coord-recent-log log limit) log)))
-    (if entries
-        (mapconcat
-         (lambda (entry)
-           (format "  [%s] %s: %s"
-                   (propertize (plist-get entry :time) 'face 'magnus-status-instance-dir)
-                   (propertize (plist-get entry :agent) 'face 'magnus-status-instance-name)
-                   (plist-get entry :message)))
-         entries
-         "\n")
-      (propertize "  No messages yet" 'face 'magnus-status-empty-hint))))
 
 ;;; Interactive commands
 

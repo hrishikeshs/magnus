@@ -4,28 +4,6 @@
 (require 'cl-lib)
 (require 'magnus-coord)
 
-(ert-deftest magnus-coord-integration-legacy-skill-api-is-explicit-only ()
-  "The shipped skill API works without joining normal coordination setup."
-  (let* ((directory (make-temp-file "magnus-coord-legacy-skill-" t))
-         (magnus-coord-skill-file "legacy/coordinate/SKILL.md")
-         (skill (expand-file-name magnus-coord-skill-file directory)))
-    (unwind-protect
-        (progn
-          (should (equal (magnus-coord-skill-path directory) skill))
-          (magnus-coord-ensure-file directory)
-          (should-not (file-exists-p skill))
-          (should (equal (magnus-coord-ensure-skill directory) skill))
-          (should (file-regular-p skill))
-          (with-temp-buffer
-            (insert-file-contents skill)
-            (should (string-match-p "# Coordination Check-in"
-                                    (buffer-string)))
-            (should
-             (string-match-p
-              (regexp-quote (magnus-coord-display-file directory))
-              (buffer-string)))))
-      (delete-directory directory t))))
-
 (ert-deftest magnus-coord-integration-poll-reads-once-per-change ()
   "One Markdown revision is read once and shared by every consumer."
   (let* ((directory (make-temp-file "magnus-coord-poll-" t))

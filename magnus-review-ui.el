@@ -943,12 +943,6 @@ Return a plist containing equal-tested hash tables under `:inline' and
       (car (magnus-review-ui--resolve-identity))
     magnus-review-ui--review))
 
-(defun magnus-review-ui-current-round ()
-  "Return the review round displayed in the current reader buffer."
-  (if magnus-review-ui--review-id
-      (cdr (magnus-review-ui--resolve-identity))
-    magnus-review-ui--round))
-
 (defun magnus-review-ui--remember-identity (review round)
   "Remember stable identity for resolved REVIEW and ROUND."
   (setq-local magnus-review-ui--review review
