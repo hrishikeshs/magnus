@@ -50,25 +50,13 @@
     (error
      (list :magnus_review_ui_error (error-message-string err)))))
 
-(defun magnus-review-ui--result-body (result)
-  "Return the canonical review payload within RESULT's envelope."
-  (plist-get result :result))
-
 (defun magnus-review-ui--result-field (result key)
   "Return KEY from the canonical structured RESULT envelope."
-  (plist-get (magnus-review-ui--result-body result) key))
-
-(defun magnus-review-ui--summary (result)
-  "Return the summary from structured RESULT."
-  (magnus-review-ui--result-field result :summary))
+  (plist-get (plist-get result :result) key))
 
 (defun magnus-review-ui--result-error (result)
   "Return a structured-result loading error from RESULT, if present."
   (plist-get result :magnus_review_ui_error))
-
-(defun magnus-review-ui--findings (result)
-  "Return the findings list from structured RESULT."
-  (magnus-review-ui--result-field result :findings))
 
 ;;; Customization and faces
 
@@ -210,13 +198,6 @@
   "Return a short display form of OID."
   (let ((text (magnus-review-ui--string oid "????????")))
     (substring text 0 (min 8 (length text)))))
-
-(defun magnus-review-ui--valid-oid-p (oid)
-  "Return non-nil when OID is safe to pass as a resolved Git object ID."
-  (and (stringp oid)
-       (string-match-p
-        "\\`\\(?:[[:xdigit:]]\\{40\\}\\|[[:xdigit:]]\\{64\\}\\)\\'"
-        oid)))
 
 (defun magnus-review-ui--git (root &rest args)
   "Run Git in ROOT with ARGS and return its output.
@@ -494,9 +475,9 @@ Signal an error containing Git's diagnostic when the command fails."
   "Load and parse REVIEW ROUND's immutable base..head diff."
   (let ((base (magnus-review-round-base-oid round))
         (head (magnus-review-round-head-oid round)))
-    (unless (magnus-review-ui--valid-oid-p base)
+    (unless (magnus-review--valid-oid-p base)
       (error "Review round has no resolved base object ID"))
-    (unless (magnus-review-ui--valid-oid-p head)
+    (unless (magnus-review--valid-oid-p head)
       (error "Review round has no resolved head object ID"))
     (magnus-review-ui--validate-result-scope round magnus-review-ui--result)
     (let ((evidence (magnus-review-ui--persisted-evidence review round)))
@@ -703,9 +684,9 @@ Return a plist containing equal-tested hash tables under `:inline' and
                           'face 'error))
       (magnus-review-ui--insert-block
        (magnus-review-ui--result-error magnus-review-ui--result) "    "))
-     ((magnus-review-ui--summary magnus-review-ui--result)
+     ((magnus-review-ui--result-field magnus-review-ui--result :summary)
       (magnus-review-ui--insert-block
-       (magnus-review-ui--summary magnus-review-ui--result) "  "))
+       (magnus-review-ui--result-field magnus-review-ui--result :summary) "  "))
      (t
       (insert (propertize "  No summary was returned.\n"
                           'face 'magnus-review-ui-metadata))))
@@ -861,10 +842,6 @@ Return a plist containing equal-tested hash tables under `:inline' and
   "Insert FILE, using INLINE and FILE-FINDINGS assignment tables."
   (let* ((path (magnus-review-ui--file-display-path file))
          (fallbacks (reverse (gethash path file-findings)))
-         (hunk-findings
-          (seq-some (lambda (hunk)
-                      (magnus-review-ui--hunk-inline-findings file hunk inline))
-                    (magnus-review-ui--file-hunks file)))
          (finding-count
           (+ (length fallbacks)
              (cl-loop for hunk in (magnus-review-ui--file-hunks file)
@@ -874,8 +851,7 @@ Return a plist containing equal-tested hash tables under `:inline' and
          (exact-path (or current-path (magnus-review-ui--file-old-path file)))
          (side (if current-path 'head 'base)))
     (magit-insert-section
-        (magnus-review-ui-file-section path (and (null fallbacks)
-                                                  (null hunk-findings))
+        (magnus-review-ui-file-section path (zerop finding-count)
           :path exact-path :current-path current-path :line 1 :side side)
       (magit-insert-heading
        (propertize
@@ -916,7 +892,8 @@ Return a plist containing equal-tested hash tables under `:inline' and
 (defun magnus-review-ui--render (files)
   "Render the current review around parsed diff FILES."
   (let* ((findings (magnus-review-ui--normalize-findings
-                    (magnus-review-ui--findings magnus-review-ui--result)))
+                    (magnus-review-ui--result-field
+                     magnus-review-ui--result :findings)))
          (assigned (magnus-review-ui--assign-findings files findings))
          (inline (plist-get assigned :inline))
          (file-findings (plist-get assigned :file))
@@ -1125,23 +1102,16 @@ When REFRESH-FROM-DISK is non-nil, re-read a strictly newer manifest first."
 (defun magnus-review-ui--location-at-point ()
   "Return exact and current-worktree location data at point."
   (let* ((position (point))
-         (path (or (get-text-property position 'magnus-review-ui-path)
-                   (get-text-property (line-beginning-position)
-                                      'magnus-review-ui-path))))
+         (bol (line-beginning-position))
+         (prop (lambda (key)
+                 (or (get-text-property position key)
+                     (get-text-property bol key))))
+         (path (funcall prop 'magnus-review-ui-path)))
     (if path
         (list :path path
-              :current-path
-              (or (get-text-property position 'magnus-review-ui-current-path)
-                  (get-text-property (line-beginning-position)
-                                     'magnus-review-ui-current-path))
-              :line
-              (or (get-text-property position 'magnus-review-ui-line)
-                  (get-text-property (line-beginning-position)
-                                     'magnus-review-ui-line))
-              :side
-              (or (get-text-property position 'magnus-review-ui-side)
-                  (get-text-property (line-beginning-position)
-                                     'magnus-review-ui-side)))
+              :current-path (funcall prop 'magnus-review-ui-current-path)
+              :line (funcall prop 'magnus-review-ui-line)
+              :side (funcall prop 'magnus-review-ui-side))
       (let ((section (magit-current-section)) location)
         (while (and section (not location))
           (when (cl-typep section 'magnus-review-ui-location-section)
@@ -1156,7 +1126,7 @@ When REFRESH-FROM-DISK is non-nil, re-read a strictly newer manifest first."
 
 (defun magnus-review-ui--snapshot-contents (root oid path)
   "Return PATH's contents at OID in ROOT."
-  (unless (magnus-review-ui--valid-oid-p oid)
+  (unless (magnus-review--valid-oid-p oid)
     (user-error "Review snapshot has no resolved object ID"))
   (unless (magnus-review-ui--normalize-path path)
     (user-error "Review finding has no safe repository path"))
