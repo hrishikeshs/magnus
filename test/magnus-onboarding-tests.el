@@ -195,12 +195,5 @@
   ;; convention as long as they remain one safe path segment.
   (should (magnus-instances-valid-name-p "Wise Deer ☃")))
 
-(ert-deftest magnus-onboarding-legacy-wrapper-never-invents-an-instance-id ()
-  (let ((prompt (magnus-process--onboarding-new "legacy-agent" nil)))
-    (should (string-match-p "No durable Magnus UUID was available" prompt))
-    (should (string-match-p "Do not invent one" prompt))
-    (should (string-match-p "display name in the shared coordination file"
-                            prompt))))
-
 (provide 'magnus-onboarding-tests)
 ;;; magnus-onboarding-tests.el ends here

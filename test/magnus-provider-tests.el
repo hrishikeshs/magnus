@@ -430,10 +430,7 @@ DATE defaults to the original deterministic test fixture date."
       (with-temp-buffer
         (magnus-trace-mode)
         (setq magnus-trace--instance instance)
-        (cl-letf (((symbol-function 'magnus-process--list-sessions)
-                   (lambda (&rest _arguments)
-                     (ert-fail "Trace attempted project-wide session discovery"))))
-          (magnus-trace-refresh))
+        (magnus-trace-refresh)
         (should (string-match-p "Waiting for session" (buffer-string)))
         (should-not (magnus-instance-session-id instance))))))
 

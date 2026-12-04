@@ -106,5 +106,37 @@ prefixes.  The original environment is never modified."
                       prefixes)))))
    environment))
 
+(defun magnus-environment-atomic-write
+    (file contents &optional prefix coding modes)
+  "Atomically write CONTENTS to FILE via a sibling temporary file.
+PREFIX names the temporary file prefix (default \".magnus-tmp-\").
+CODING sets `coding-system-for-write' (default `utf-8-unix').
+When MODES is non-nil, apply `set-file-modes' before and after rename."
+  (let* ((file (expand-file-name file))
+         (directory (file-name-directory file))
+         (temporary (make-temp-file
+                     (expand-file-name (or prefix ".magnus-tmp-") directory)))
+         write-error)
+    (unwind-protect
+        (condition-case err
+            (progn
+              (let ((coding-system-for-write (or coding 'utf-8-unix)))
+                (write-region contents nil temporary nil 'quiet))
+              (when modes
+                (set-file-modes temporary modes))
+              (rename-file temporary file t)
+              (setq temporary nil)
+              (when modes
+                (set-file-modes file modes)))
+          (error (setq write-error err)))
+      (when (and temporary (file-exists-p temporary))
+        (condition-case cleanup-error
+            (delete-file temporary)
+          (error
+           (unless write-error
+             (setq write-error cleanup-error))))))
+    (when write-error
+      (signal (car write-error) (cdr write-error)))))
+
 (provide 'magnus-environment)
 ;;; magnus-environment.el ends here

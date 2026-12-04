@@ -79,7 +79,6 @@
 (declare-function magnus-process-create-headless "magnus-process")
 (declare-function magnus-health-start "magnus-health")
 (declare-function magnus-coord-setup-attention-tracking "magnus-coord")
-(declare-function magnus-coord-attention-load "magnus-coord")
 (declare-function magnus-coord-nudge-agent "magnus-coord")
 (declare-function magnus-instances-active-list "magnus-instances")
 (declare-function magnus-process-archive "magnus-process")
@@ -156,14 +155,6 @@ only tools listed here will be available."
 (defcustom magnus-buffer-name "*magnus*"
   "Name of the magnus status buffer."
   :type 'string
-  :group 'magnus)
-
-(defcustom magnus-attention-data-file
-  (expand-file-name ".magnus/attention.el" (getenv "HOME"))
-  "File to persist attention pattern data across Emacs sessions.
-Stored in ~/.magnus/ so it survives Emacs config resets and
-package reinstalls."
-  :type 'file
   :group 'magnus)
 
 (defcustom magnus-agents-index-file
@@ -578,13 +569,9 @@ them now; new agents populate once their memory file exists."
          (list
           (cons (expand-file-name "magnus-state.el" user-emacs-directory)
                 magnus-state-file)
-          (cons (expand-file-name "magnus-attention-data.el" user-emacs-directory)
-                magnus-attention-data-file)
           ;; Also check ~/.claude/ (brief intermediate location)
           (cons (expand-file-name ".claude/magnus-state.el" (getenv "HOME"))
-                magnus-state-file)
-          (cons (expand-file-name ".claude/magnus-attention-data.el" (getenv "HOME"))
-                magnus-attention-data-file))))
+                magnus-state-file))))
     (dolist (pair migrations)
       (let ((old (car pair))
             (new (cdr pair)))
@@ -648,7 +635,6 @@ them now; new agents populate once their memory file exists."
             (magnus-attention-start)
             (magnus-coord-start-reminders)
             (magnus-health-start)
-            (magnus-coord-attention-load)
             (magnus-coord-setup-attention-tracking)
             (setq magnus--initialized t
                   complete t))

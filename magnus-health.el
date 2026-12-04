@@ -21,7 +21,6 @@
 
 (declare-function magnus-process-running-p "magnus-process")
 
-(defvar magnus-claude-executable)
 (defvar magnus-headless-model)
 (declare-function magnus--strip-thinking-markers "magnus")
 
@@ -52,6 +51,19 @@
 The bundled static message rotation remains available when this is nil.  AI
 generation uses Magnus's single bounded background queue."
   :type 'boolean
+  :group 'magnus)
+
+(defcustom magnus-health-dashboard-ai-provider 'agy
+  "Headless provider used to generate optional dashboard fortune messages.
+Defaults to `agy' (Antigravity / Gemini) to keep fortune generation light."
+  :type 'symbol
+  :group 'magnus)
+
+(defcustom magnus-health-dashboard-ai-model "gemini-2.5-flash"
+  "Model used for optional dashboard fortune generation.
+When nil, falls back to `magnus-headless-model' or the provider default."
+  :type '(choice (const :tag "Default (magnus-headless-model)" nil)
+                 (string :tag "Model name"))
   :group 'magnus)
 
 ;;; Faces
@@ -319,7 +331,7 @@ famous quotes, editor wars, debugging gallows humor, open source philosophy. \
 Think: fortune cookies written by a sarcastic Lisp hacker who manages AI \
 coding agents. One message per line. No numbering. No quotes. No bullet \
 points. Under 100 characters each. Be fresh and topical."
-  "Prompt sent to Claude to generate fresh dashboard messages.")
+  "Prompt sent to the dashboard AI provider to generate fresh messages.")
 
 (defvar magnus-health-dashboard--msg-queue nil
   "Queue of AI-generated messages waiting to be displayed.")
@@ -334,22 +346,26 @@ points. Under 100 characters each. Be fresh and topical."
   "Background queue key for optional dashboard message generation.")
 
 (defun magnus-health-dashboard--generate-messages ()
-  "Queue a text-only Claude job to generate fresh dashboard messages.
-The static list remains active while the optional job waits or fails."
+  "Queue a lightweight text-only job to generate fresh dashboard messages.
+Uses `magnus-health-dashboard-ai-provider' and
+`magnus-health-dashboard-ai-model'.  The static list remains active while
+the optional job waits or fails."
   (when (and magnus-health-dashboard-ai-messages
              (not magnus-health-dashboard--generating)
-             (bound-and-true-p magnus-claude-executable))
+             magnus-health-dashboard-ai-provider)
     (setq magnus-health-dashboard--generating t
           magnus-health-dashboard--gen-output "")
     (unless
         (magnus-background-submit
-         magnus-health-dashboard--job-key 'claude
+         magnus-health-dashboard--job-key magnus-health-dashboard-ai-provider
          (list :purpose 'agent
                :directory (expand-file-name "~")
                :prompt magnus-health-dashboard--gen-prompt
                :allowed-tools ""
-               :model (and (boundp 'magnus-headless-model)
-                           magnus-headless-model)
+               :model (or magnus-health-dashboard-ai-model
+                          (and (boundp 'magnus-headless-model)
+                               magnus-headless-model))
+               :effort "low"
                :name "dashboard-fortunes")
          (list
           :on-complete

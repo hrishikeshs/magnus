@@ -27,8 +27,6 @@
          (magnus-coord--processed-dms nil)
          (magnus-coord--processed-summons nil)
          (magnus-coord--states nil)
-         (magnus-process--legacy-session-launches
-          (make-hash-table :test #'equal))
          (magnus-coord--session-start-times
           (make-hash-table :test #'equal)))
      ,@body))
@@ -562,14 +560,8 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
           (cl-letf
               (((symbol-value 'magnus-claude-executable) "claude")
                ((symbol-value 'magnus--summon-context) nil)
-               ((symbol-function
-                 'magnus-process--claude-session-id-supported-p)
-                (lambda () t))
                ((symbol-function 'magnus-process--fresh-claude-session-id)
                 (lambda () "11111111-1111-4111-a111-111111111111"))
-               ((symbol-function 'magnus-process--list-sessions)
-                (lambda (_directory)
-                  (error "explicit session launch must not scan")))
                ((symbol-function 'magnus-terminal-create-command-buffer)
                 (lambda (_name command &optional environment)
                   (setq sent-command command)
@@ -689,26 +681,10 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
              ((symbol-function 'cancel-timer)
               (lambda (timer) (setq cancelled timer))))
           (should-error
-           (magnus-process--watch-for-session instance directory nil))
+           (magnus-process--watch-for-session instance directory "candidate"))
           (should (eq removed 'watch-descriptor))
           (should (eq cancelled poll-timer)))
       (delete-directory directory t))))
-
-(ert-deftest magnus-process-claude-session-support-probe-is-cached ()
-  (let ((magnus-claude-executable "/opt/Claude Code/claude")
-        (magnus-process--claude-session-id-support-cache
-         (make-hash-table :test #'equal))
-        (calls 0))
-    (cl-letf (((symbol-function 'executable-find)
-               (lambda (_executable) "/opt/Claude Code/claude"))
-              ((symbol-function 'call-process)
-               (lambda (&rest _arguments)
-                 (cl-incf calls)
-                 (insert "  --session-id <uuid>\n")
-                 0)))
-      (should (magnus-process--claude-session-id-supported-p))
-      (should (magnus-process--claude-session-id-supported-p))
-      (should (= calls 1)))))
 
 (ert-deftest magnus-process-claude-command-preserves-executable-prefix ()
   "Executable paths and shipped embedded flags become safe argv prefixes."
@@ -779,24 +755,6 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                   (list "--session-id" "fixture-session" onboarding))))
       (delete-directory directory t))))
 
-(ert-deftest magnus-process-claude-session-probe-includes-prefix-flags ()
-  (let ((magnus-claude-executable "claude --fixture-flag")
-        (magnus-process--claude-session-id-support-cache
-         (make-hash-table :test #'equal))
-        arguments)
-    (cl-letf (((symbol-function 'executable-find)
-               (lambda (command)
-                 (and (equal command "claude") "/bin/claude")))
-              ((symbol-function 'call-process)
-               (lambda (&rest given)
-                 (setq arguments given)
-                 (insert "  --session-id <uuid>\n")
-                 0)))
-      (should (magnus-process--claude-session-id-supported-p))
-      (should (equal arguments
-                     '("/bin/claude" nil t nil
-                       "--fixture-flag" "--help"))))))
-
 (ert-deftest magnus-process-concurrent-claude-launches-capture-exact-sessions ()
   (magnus-test-process-lifecycle--isolated
     (let* ((directory (make-temp-file "magnus-concurrent-claude-" t))
@@ -814,16 +772,10 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
       (setenv "HOME" home)
       (unwind-protect
           (cl-letf
-              (((symbol-function
-                 'magnus-process--claude-session-id-supported-p)
-                (lambda () t))
-               ((symbol-function 'magnus-process--fresh-claude-session-id)
+              (((symbol-function 'magnus-process--fresh-claude-session-id)
                 (lambda ()
                   (prog1 (car candidates)
                     (setq candidates (cdr candidates)))))
-               ((symbol-function 'magnus-process--list-sessions)
-                (lambda (_directory)
-                  (error "exact session launches must not scan")))
                ((symbol-function 'magnus-terminal-create-command-buffer)
                 (lambda (name command &optional _environment)
                   (let ((buffer (generate-new-buffer (concat " *" name))))
@@ -834,10 +786,9 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                ((symbol-function 'run-with-timer)
                 (lambda (&rest _arguments) nil))
                ((symbol-function 'magnus-process--watch-for-session)
-                (lambda (instance project before &optional candidate owner
-                                  _legacy-token owner-process)
+                (lambda (instance project candidate &optional owner owner-process)
                   (push (list :instance instance :directory project
-                              :before before :candidate candidate
+                              :candidate candidate
                               :owner owner :owner-process owner-process)
                         watches))))
             (magnus-process--spawn first)
@@ -852,7 +803,6 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                      (path
                       (magnus-process--session-candidate-path
                        directory candidate)))
-                (should-not (plist-get watch :before))
                 (should (eq owner (magnus-instance-buffer instance)))
                 (should (eq (plist-get watch :owner-process)
                             (get-buffer-process owner)))
@@ -873,7 +823,7 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                 (with-temp-file path (insert "{}\n"))
                 (should
                  (eq (magnus-process--detect-new-session
-                      instance directory nil '(nil nil nil)
+                      instance directory '(nil nil nil)
                       candidate owner)
                      'captured))))
             (should
@@ -887,93 +837,6 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
             (kill-buffer buffer)))
         (delete-directory directory t)
         (delete-directory home t)))))
-
-(ert-deftest magnus-process-legacy-claude-launches-serialize-session-capture ()
-  (magnus-test-process-lifecycle--isolated
-    (let* ((directory (make-temp-file "magnus-legacy-serialize-" t))
-           (magnus-claude-executable "claude")
-           (first (magnus-instances-create directory "legacy-first"))
-           (second (magnus-instances-create directory "legacy-second"))
-           (buffers nil)
-           commands
-           first-token)
-      (unwind-protect
-          (cl-letf
-              (((symbol-function
-                 'magnus-process--claude-session-id-supported-p)
-                (lambda () nil))
-               ((symbol-function 'magnus-process--list-sessions)
-                (lambda (_directory) nil))
-               ((symbol-function 'magnus-terminal-create-command-buffer)
-                (lambda (name command &optional _environment)
-                  (let ((buffer (generate-new-buffer (concat " *" name))))
-                    (push buffer buffers)
-                    (push command commands)
-                    buffer)))
-               ((symbol-function 'magnus-process--setup-sentinel) #'ignore)
-               ((symbol-function 'run-with-timer)
-                (lambda (&rest _arguments) nil))
-               ((symbol-function 'magnus-process--watch-for-session)
-                (lambda (_instance _project _before &optional _candidate
-                                  _owner legacy-token _owner-process)
-                  (setq first-token legacy-token))))
-            (magnus-process--spawn first)
-            (let ((err (should-error (magnus-process--spawn second)
-                                     :type 'user-error)))
-              (should (string-match-p "already resolving"
-                                      (error-message-string err))))
-            (should first-token)
-            (should (= (length buffers) 1))
-            (should (= (length commands) 1))
-            (should
-             (string-prefix-p
-              (concat (magnus-process--claude-command) " ")
-              (car commands)))
-            (should
-             (string-match-p
-              (regexp-quote (shell-quote-argument "You are legacy-first"))
-              (car commands)))
-            (should-not (magnus-instance-buffer second))
-            (should-not (magnus-instance-session-id second))
-            (magnus-process--release-legacy-session-launch
-             directory first-token)
-            (should-not
-             (gethash (magnus-coord--normalized-directory directory)
-                      magnus-process--legacy-session-launches)))
-        (dolist (buffer buffers)
-          (when (buffer-live-p buffer)
-            (kill-buffer buffer)))
-        (delete-directory directory t)))))
-
-(ert-deftest magnus-process-legacy-session-capture-rejects-ambiguous-delta ()
-  (magnus-test-process-lifecycle--isolated
-    (let* ((directory (make-temp-file "magnus-ambiguous-session-" t))
-           (instance (magnus-instances-create directory "legacy-claude"))
-           (owner (generate-new-buffer " *legacy-claude-owner*"))
-           (token (cons instance 'legacy-launch))
-           cleaned)
-      (unwind-protect
-          (progn
-            (magnus-instances-update instance :buffer owner :status 'running)
-            (magnus-process--reserve-legacy-session-launch directory token)
-            (cl-letf (((symbol-function 'magnus-process--list-sessions)
-                       (lambda (_directory) '("old" "fresh-a" "fresh-b")))
-                      ((symbol-function
-                        'magnus-process--cleanup-session-watch)
-                       (lambda (resources) (setq cleaned resources))))
-              (should
-               (eq (magnus-process--detect-new-session
-                    instance directory '("old") '(watch poll cleanup)
-                    nil owner token)
-                   'ambiguous)))
-            (should-not (magnus-instance-session-id instance))
-            (should (equal cleaned '(watch poll cleanup)))
-            (should-not
-             (gethash (magnus-coord--normalized-directory directory)
-                      magnus-process--legacy-session-launches)))
-        (when (buffer-live-p owner)
-          (kill-buffer owner))
-        (delete-directory directory t)))))
 
 (ert-deftest magnus-process-exact-session-watcher-rejects-stale-owner ()
   (magnus-test-process-lifecycle--isolated
@@ -1000,7 +863,7 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                        (lambda (resources) (setq cleaned resources))))
               (should
                (eq (magnus-process--detect-new-session
-                    instance directory nil '(watch poll cleanup)
+                    instance directory '(watch poll cleanup)
                     candidate stale-owner)
                    'stale)))
             (should-not (magnus-instance-session-id instance))
@@ -1047,8 +910,8 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                        (lambda (resources) (setq cleaned resources))))
               (should
                (eq (magnus-process--detect-new-session
-                    instance directory nil '(watch poll cleanup)
-                    candidate buffer nil old-process)
+                    instance directory '(watch poll cleanup)
+                    candidate buffer old-process)
                    'stale)))
             (should-not (magnus-instance-session-id instance))
             (should (equal cleaned '(watch poll cleanup))))
@@ -1095,8 +958,8 @@ When PRE-EXISTING is non-nil, seed NAME's Active Work row."
                        (lambda (resources) (setq cleaned resources))))
               (should
                (eq (magnus-process--detect-new-session
-                    old-instance directory nil '(watch poll cleanup)
-                    candidate buffer nil process)
+                    old-instance directory '(watch poll cleanup)
+                    candidate buffer process)
                    'captured)))
             (should-not (magnus-instance-session-id old-instance))
             (should (equal (magnus-instance-session-id restored) candidate))

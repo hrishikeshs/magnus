@@ -125,7 +125,6 @@
 
 (ert-deftest magnus-dashboard-ai-messages-are-opt-in-and-cancel-scoped ()
   (let ((magnus-health-dashboard-ai-messages nil)
-        (magnus-claude-executable "claude --fixture-flag")
         (magnus-health-dashboard--generating nil)
         submission cancelled)
     (cl-letf (((symbol-function 'executable-find)
@@ -144,6 +143,10 @@
       (magnus-health-dashboard--generate-messages)
       (should (equal (car submission)
                      magnus-health-dashboard--job-key))
+      (should (eq (nth 1 submission) 'agy))
+      (should (equal (plist-get (nth 2 submission) :model)
+                     "gemini-2.5-flash"))
+      (should (equal (plist-get (nth 2 submission) :effort) "low"))
       (should (equal (plist-get (nth 2 submission) :allowed-tools) ""))
       (should magnus-health-dashboard--generating)
       (magnus-health-dashboard--stop)
