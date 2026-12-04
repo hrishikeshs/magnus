@@ -139,6 +139,10 @@ deliberately point into a shared directory."
     (unless (magnus-persistence--timestamp-p
              (magnus-instance-purged-at instance))
       (error "Invalid Magnus state record %d: invalid archive timestamp" index))
+    (let ((predecessor-id (magnus-instance-effective-predecessor-id instance)))
+      (unless (or (null predecessor-id)
+                  (magnus-instances-valid-id-p predecessor-id))
+        (error "Invalid Magnus state record %d: invalid predecessor id" index)))
     instance))
 
 (defun magnus-persistence--deserialize-state (state)
