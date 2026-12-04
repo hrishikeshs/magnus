@@ -70,6 +70,7 @@
 (declare-function magnus-status "magnus-status")
 (declare-function magnus-process-create "magnus-process")
 (declare-function magnus-process-create-codex "magnus-process")
+(declare-function magnus-process-create-agy "magnus-process")
 (declare-function magnus-instances-list "magnus-instances")
 (declare-function magnus-instance-name "magnus-instances")
 (declare-function magnus-instance-directory "magnus-instances")
@@ -693,6 +694,18 @@ When INITIAL-MESSAGE is non-nil, include it in the first turn."
            (unless (string-empty-p message) message))))
   (magnus--ensure-initialized)
   (magnus-process-create-codex directory name initial-message))
+
+;;;###autoload
+(defun magnus-create-agy (&optional directory name initial-message)
+  "Create an opt-in Antigravity CLI instance in its native TUI.
+DIRECTORY and NAME have the same meaning as in `magnus-create-instance'.
+When INITIAL-MESSAGE is non-nil, include it in the first turn."
+  (interactive
+   (list nil nil
+         (let ((message (read-string "Initial Antigravity task (RET to skip): ")))
+           (unless (string-empty-p message) message))))
+  (magnus--ensure-initialized)
+  (magnus-process-create-agy directory name initial-message))
 
 ;;;###autoload
 (defun magnus-create-headless (prompt &optional directory name)

@@ -188,6 +188,7 @@ review actions."
   [1 "Instance Actions"
    (1 "c" "Create Claude agent" magnus-status-create)
    (1 "X" "Create Codex agent" magnus-transient-create-codex)
+   (1 "G" "Create Antigravity agent" magnus-transient-create-agy)
    (1 "h" "Create headless Claude task" magnus-transient-create-headless)
    (1 "M" "Migrate selected agent" magnus-migrate-dispatch)
    (1 "k" "Archive instance" magnus-status-archive)
@@ -282,7 +283,7 @@ review actions."
   [1 :description magnus-transient--review-options-heading
    :if magnus-transient--review-request-new-p
    (1 "p" "Provider" "--provider="
-    :choices ("opposite" "claude" "codex"))
+    :choices ("opposite" "claude" "codex" "agy"))
    (1 "m" "Model" "--model=")
    (1 "e" "Effort" "--effort="
     :choices ("low" "medium" "high" "xhigh" "max"))])
@@ -549,6 +550,16 @@ When called from the status buffer, use the review at point."
          (magnus--creation-task initial-message))
     (magnus-process-create
      (magnus-transient--creation-directory) nil 'codex initial-message)
+    (magnus-status-refresh)))
+
+(defun magnus-transient-create-agy ()
+  "Create an Antigravity agent in the selected status row's project."
+  (interactive)
+  (let* ((task (read-string "Initial Antigravity task (RET to skip): "))
+         (initial-message (unless (string-empty-p task) task))
+         (magnus--creation-task initial-message))
+    (magnus-process-create
+     (magnus-transient--creation-directory) nil 'agy initial-message)
     (magnus-status-refresh)))
 
 (defun magnus-transient-create-headless ()

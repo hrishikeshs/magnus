@@ -39,7 +39,8 @@
 When nil, use the provider opposite the author agent."
   :type '(choice (const :tag "Opposite the author" nil)
                  (const :tag "Claude" claude)
-                 (const :tag "Codex" codex))
+                 (const :tag "Codex" codex)
+                 (const :tag "Antigravity" agy))
   :group 'magnus)
 
 (defcustom magnus-review-default-effort 'high
