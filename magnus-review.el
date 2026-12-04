@@ -1177,10 +1177,6 @@ until `magnus-review-complete-round' succeeds."
                      (error-message-string cleanup-error))))
          (signal (car original-error) (cdr original-error)))))))
 
-(defun magnus-review--safe-regular-file-p (path)
-  "Return non-nil when PATH is a regular, non-symlink file."
-  (and (file-regular-p path) (not (file-symlink-p path))))
-
 (defun magnus-review--lineage-lock-target (review)
   "Return the file-lock target for REVIEW's durable manifest."
   (magnus-review-manifest-path review))

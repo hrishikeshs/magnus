@@ -708,5 +708,101 @@ With FORCE, kill the process immediately; otherwise send an interrupt."
         (kill-process process)
       (interrupt-process process))))
 
+;;; Shared stream-json provider helpers
+
+(defun magnus-headless-option-string (value)
+  "Return optional CLI VALUE as a string."
+  (cond
+   ((null value) nil)
+   ((symbolp value) (symbol-name value))
+   ((stringp value) value)
+   (t (format "%s" value))))
+
+(defun magnus-headless-parse-structured-result (text)
+  "Parse structured JSON result TEXT into alists and lists."
+  (json-parse-string text
+                     :object-type 'alist
+                     :array-type 'list
+                     :null-object nil
+                     :false-object nil))
+
+(defun magnus-headless-assistant-text (event)
+  "Return concatenated visible assistant text from stream-json EVENT."
+  (let* ((message (alist-get 'message event))
+         (content (and (listp message) (alist-get 'content message)))
+         (blocks (cond
+                  ((vectorp content) (append content nil))
+                  ((listp content) content))))
+    (mapconcat
+     #'identity
+     (delq nil
+           (mapcar
+            (lambda (block)
+              (when (and (listp block)
+                         (equal (alist-get 'type block) "text")
+                         (stringp (alist-get 'text block)))
+                (alist-get 'text block)))
+            blocks))
+     "")))
+
+(defun magnus-headless-decode-stream-json (provider label event request)
+  "Normalize one stream-json EVENT for PROVIDER (display LABEL) and REQUEST."
+  (let* ((type (alist-get 'type event))
+         (subtype (alist-get 'subtype event))
+         (status (alist-get 'status event))
+         (session-entry (or (assq 'session_id event)
+                            (assq 'conversation_id event)))
+         (structured-entry (assq 'structured_output event))
+         (result-text (or (alist-get 'result event)
+                          (alist-get 'response event)))
+         (assistant-text (and (equal type "assistant")
+                              (magnus-headless-assistant-text event)))
+         (cost-usd (alist-get 'cost_usd event))
+         (canonical (list :type (or type "unknown")
+                          :provider provider
+                          :raw event)))
+    (when (and (stringp assistant-text)
+               (not (string-empty-p assistant-text)))
+      (setq canonical (plist-put canonical :text assistant-text)))
+    (when (numberp cost-usd)
+      (setq canonical (plist-put canonical :cost-usd cost-usd)))
+    (when session-entry
+      (setq canonical
+            (plist-put canonical :session-id (cdr session-entry))))
+    (when structured-entry
+      (setq canonical
+            (plist-put canonical :structured-result
+                       (cdr structured-entry))))
+    (when (and (equal type "result")
+               (or (plist-get request :schema-json)
+                   (plist-get request :schema-file))
+               (not structured-entry)
+               (stringp result-text))
+      (condition-case err
+          (setq canonical
+                (plist-put canonical :structured-result
+                           (magnus-headless-parse-structured-result
+                            result-text)))
+        (error
+         (setq canonical
+               (plist-put canonical :decode-error
+                          (format "%s result is not schema JSON: %s"
+                                  label (error-message-string err)))))))
+    (when (equal type "result")
+      (setq canonical (plist-put canonical :terminal t))
+      (when (or (alist-get 'is_error event)
+                (and subtype (not (equal subtype "success")))
+                (and (stringp status)
+                     (not (member (upcase status) '("SUCCESS" "OK")))))
+        (setq canonical
+              (plist-put
+               canonical :error
+               (list :subtype (or subtype status)
+                     :message (or result-text
+                                  (format "%s result ended as %s"
+                                          label
+                                          (or subtype status "an error"))))))))
+    canonical))
+
 (provide 'magnus-headless)
 ;;; magnus-headless.el ends here

@@ -391,14 +391,6 @@ The file is placed in the project directory for easy access."
   (message "Context copied to clipboard (%d chars)"
            (- (point-max) (point-min))))
 
-(defun magnus-context-get-content (directory)
-  "Get the context content for DIRECTORY as a string."
-  (let ((file (magnus-context--context-file directory)))
-    (when (file-exists-p file)
-      (with-temp-buffer
-        (insert-file-contents file)
-        (buffer-string)))))
-
 ;;; Cleanup on exit
 
 (defun magnus-context--save-all ()

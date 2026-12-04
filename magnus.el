@@ -334,13 +334,6 @@ memory excerpt otherwise."
                     candidates))))))
     (nreverse candidates)))
 
-(defun magnus--dormant-candidates (directory existing)
-  "Return dormant agent candidates in DIRECTORY.
-EXISTING is the list of names to exclude.
-Returns an alist of (NAME . SUMMARY) pairs, using expertise index
-tags when available, falling back to memory excerpt."
-  (magnus-expertise-candidates directory existing))
-
 (defun magnus--read-memory-summary (file)
   "Read the first 500 characters of memory FILE as a summary."
   (with-temp-buffer

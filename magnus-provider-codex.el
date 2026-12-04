@@ -9,29 +9,20 @@
 ;;; Commentary:
 
 ;; Opt-in Codex support using the native Codex TUI as the single owner of each
-;; session.  Magnus launches Codex directly in vterm, delivers coordination
-;; messages through that terminal, and discovers new session IDs from Codex's
-;; local rollout records so archived agents can be resumed later.
+;; session.  Delegates shared vterm lifecycle and delivery to
+;; `magnus-provider-tui' while owning Codex rollout discovery, trace decoding,
+;; and `codex exec' headless reviews.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'json)
 (require 'subr-x)
 (require 'magnus-environment)
+(require 'magnus-headless)
 (require 'magnus-instances)
 (require 'magnus-onboarding)
 (require 'magnus-provider)
-(require 'magnus-terminal)
-
-(declare-function magnus-status-refresh "magnus-status")
-(declare-function vterm-send-key "vterm" (key &optional shift meta ctrl))
-(declare-function vterm-send-return "vterm" ())
-(declare-function vterm-send-string "vterm" (string &optional paste-p))
-(defvar magnus-buffer-name)
-(defvar magnus-process-ready-hook nil)
-(defvar magnus-process--instance-id nil)
-(defvar magnus-process--transaction-runtime-buffer nil)
+(require 'magnus-provider-tui)
 
 (defcustom magnus-codex-executable "codex"
   "Codex executable or command prefix used for native TUI sessions.
@@ -56,10 +47,6 @@ arriving during startup."
   :type 'number
   :group 'magnus)
 
-(defun magnus-codex--command-prefix ()
-  "Return configured Codex command as a nonempty argv prefix."
-  (magnus-environment-command-prefix magnus-codex-executable "Codex"))
-
 (defconst magnus-codex--session-scan-limit (* 1024 1024)
   "Maximum rollout bytes inspected while identifying a new session.")
 
@@ -75,22 +62,60 @@ arriving during startup."
 (defvar-local magnus-codex--instance nil
   "Magnus instance represented by the current Codex TUI buffer.")
 
+(defun magnus-codex--command-prefix ()
+  "Return configured Codex command as a nonempty argv prefix."
+  (magnus-environment-command-prefix magnus-codex-executable "Codex"))
+
+(defun magnus-codex--tui-command (instance &optional initial-message)
+  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
+  (let ((session-id (magnus-instance-session-id instance)))
+    (mapconcat
+     #'shell-quote-argument
+     (append (list "exec") (magnus-codex--command-prefix)
+             (when session-id (list "resume"))
+             (list "-C" (magnus-instance-directory instance))
+             (when session-id (list session-id))
+             (when initial-message (list initial-message)))
+     " ")))
+
+(defvar magnus-codex--tui-spec)
+
 (defun magnus-codex--tui-process (instance)
   "Return INSTANCE's live vterm process, or nil."
-  (when-let ((buffer (magnus-instance-buffer instance)))
-    (and (buffer-live-p buffer)
-         (let ((process (get-buffer-process buffer)))
-           (and (process-live-p process) process)))))
+  (magnus-provider-tui-process instance))
 
-(defun magnus-codex--current-process-p (process instance)
-  "Return non-nil when PROCESS is INSTANCE's current live terminal."
-  (eq process (magnus-codex--tui-process instance)))
+(defun magnus-codex--delivery-ready-p (process)
+  "Return non-nil when PROCESS's Codex composer accepts automation."
+  (magnus-provider-tui-delivery-ready-p magnus-codex--tui-spec process))
 
-(defun magnus-codex--cancel-timer (process property)
-  "Cancel PROCESS timer stored under PROPERTY, if any."
-  (when-let ((timer (process-get process property)))
-    (cancel-timer timer)
-    (process-put process property nil)))
+(defun magnus-codex--setup-tui-sentinel (instance buffer)
+  "Track INSTANCE's interactive Codex process in BUFFER."
+  (magnus-provider-tui-setup-sentinel magnus-codex--tui-spec instance buffer))
+
+(defun magnus-codex--spawn-tui (instance prompt &optional marker files-before)
+  "Launch INSTANCE's native TUI with PROMPT.
+When MARKER is non-nil, capture its new session against FILES-BEFORE."
+  (magnus-provider-tui-spawn
+   magnus-codex--tui-spec instance prompt
+   (when marker
+     (lambda (process inst)
+       (magnus-codex--watch-for-session process inst prompt files-before)))))
+
+(defconst magnus-codex--tui-spec
+  (list :prefix "codex"
+        :label "Codex"
+        :scope 'codex
+        :buffer-instance-var 'magnus-codex--instance
+        :command-prefix-fn #'magnus-codex--command-prefix
+        :tui-command-fn #'magnus-codex--tui-command
+        :ready-delay-fn (lambda () magnus-codex-tui-ready-delay)
+        :sentinel-fn #'magnus-codex--setup-tui-sentinel
+        :spawn-fn (lambda (inst prompt)
+                    (magnus-codex--spawn-tui inst prompt))
+        :ready-p-fn #'magnus-codex--delivery-ready-p)
+  "Shared native-TUI descriptor for Codex.")
+
+;;; Rollout session discovery
 
 (defun magnus-codex--session-root ()
   "Return the root containing Codex rollout records."
@@ -117,21 +142,6 @@ arriving during startup."
         (directory-files directory t "\\`rollout-.*\\.jsonl\\'")))
     (magnus-codex--session-directories))))
 
-(defun magnus-codex--read-json-line ()
-  "Read the JSON object on the current line, returning nil when incomplete."
-  (condition-case nil
-      (let ((json-object-type 'alist)
-            (json-array-type 'list)
-            (json-key-type 'symbol)
-            (json-false nil)
-            (json-null nil))
-        (json-read-from-string
-         (buffer-substring-no-properties
-          (line-beginning-position) (line-end-position))))
-    (error
-     ;; Rollout lines may be observed before Codex finishes writing them.
-     nil)))
-
 (defun magnus-codex--same-directory-p (first second)
   "Return non-nil when FIRST and SECOND name the same directory."
   (when (and (stringp first) (stringp second))
@@ -147,7 +157,7 @@ arriving during startup."
       (with-temp-buffer
         (insert-file-contents file nil 0 magnus-codex--metadata-scan-limit)
         (goto-char (point-min))
-        (let* ((metadata (magnus-codex--read-json-line))
+        (let* ((metadata (magnus-provider-tui-read-json-line))
                (payload (and (equal (alist-get 'type metadata) "session_meta")
                              (alist-get 'payload metadata))))
           (alist-get 'session_id payload)))
@@ -184,10 +194,9 @@ Return a cons of the matching file and the latest modification time seen."
 Only the initial metadata and first user message are examined."
   (condition-case nil
       (with-temp-buffer
-        ;; The initial prompt is recorded near the beginning of a rollout.
         (insert-file-contents file nil 0 magnus-codex--session-scan-limit)
         (goto-char (point-min))
-        (let* ((metadata (magnus-codex--read-json-line))
+        (let* ((metadata (magnus-provider-tui-read-json-line))
                (payload (and (equal (alist-get 'type metadata) "session_meta")
                              (alist-get 'payload metadata)))
                (id (alist-get 'id payload))
@@ -200,7 +209,7 @@ Only the initial metadata and first user message are examined."
                       directory (alist-get 'cwd payload)))
             (forward-line 1)
             (while (and (not user-message) (not (eobp)))
-              (let* ((record (magnus-codex--read-json-line))
+              (let* ((record (magnus-provider-tui-read-json-line))
                      (event (and (equal (alist-get 'type record) "event_msg")
                                  (alist-get 'payload record))))
                 (when (equal (alist-get 'type event) "user_message")
@@ -225,7 +234,7 @@ Only the initial metadata and first user message are examined."
 
 (defun magnus-codex--finish-session-capture (process)
   "Release session-capture state owned by PROCESS."
-  (magnus-codex--cancel-timer process 'magnus-codex-capture-timer)
+  (magnus-provider-tui-cancel-timer process 'magnus-codex-capture-timer)
   (process-put process 'magnus-codex-capture-prompt nil)
   (process-put process 'magnus-codex-files-before nil)
   (process-put process 'magnus-codex-capture-deadline nil))
@@ -234,7 +243,7 @@ Only the initial metadata and first user message are examined."
   "Capture the new Codex session ID owned by PROCESS."
   (let ((instance (process-get process 'magnus-codex-instance)))
     (cond
-     ((not (magnus-codex--current-process-p process instance))
+     ((not (magnus-provider-tui-current-process-p process instance))
       (magnus-codex--finish-session-capture process))
      ((when-let ((session-id
                   (magnus-codex--find-session-id
@@ -253,8 +262,7 @@ Only the initial metadata and first user message are examined."
        (magnus-instance-name instance))))))
 
 (defun magnus-codex--watch-for-session (process instance prompt files-before)
-  "Watch PROCESS for INSTANCE's session matching PROMPT.
-FILES-BEFORE contains rollout files that predate this launch."
+  "Watch PROCESS for INSTANCE's session matching PROMPT."
   (process-put process 'magnus-codex-instance instance)
   (process-put process 'magnus-codex-capture-prompt prompt)
   (process-put process 'magnus-codex-files-before files-before)
@@ -271,330 +279,57 @@ FILES-BEFORE contains rollout files that predate this launch."
      (concat "\n\nCodex-specific developer instructions:\n"
              magnus-codex-extra-developer-instructions))))
 
-(defun magnus-codex--launch-marker (instance)
-  "Return a unique session-correlation marker for INSTANCE."
-  (concat "magnus-session-marker:"
-          (secure-hash
-           'sha256
-           (format "%s:%s:%s" (magnus-instance-id instance)
-                   (float-time) (random)))))
-
 (defun magnus-codex--onboarding-prompt (instance initial-message marker)
   "Return first-turn onboarding for INSTANCE, INITIAL-MESSAGE, and MARKER."
-  (concat
-   (magnus-codex--instructions instance)
-   (if initial-message
-       (concat "\n\nInitial task from the user:\n" initial-message)
-     (concat "\n\nNo separate task was supplied. Complete your orientation, "
-             "report that you are ready, and then wait for the user."))
-   "\n\nInternal Magnus session marker: " marker
-   ". Leave this marker in the session history; do not repeat it in replies."))
+  (magnus-provider-tui-onboarding-prompt
+   instance initial-message marker "Codex"
+   magnus-codex-extra-developer-instructions))
 
-(defun magnus-codex--tui-command (instance &optional initial-message)
-  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
-  (let ((session-id (magnus-instance-session-id instance)))
-    (mapconcat
-     #'shell-quote-argument
-     (append (list "exec") (magnus-codex--command-prefix)
-             (when session-id (list "resume"))
-             (list "-C" (magnus-instance-directory instance))
-             (when session-id (list session-id))
-             (when initial-message (list initial-message)))
-     " ")))
-
-(defun magnus-codex--setup-tui-sentinel (instance buffer)
-  "Track INSTANCE's interactive Codex process in BUFFER."
-  (when-let ((process (get-buffer-process buffer)))
-    (process-put process 'magnus-codex-instance instance)
-    (set-process-sentinel
-     process
-     (lambda (terminal _event)
-       (unless (process-live-p terminal)
-         (dolist (property '(magnus-codex-capture-timer
-                             magnus-codex-ready-timer))
-           (magnus-codex--cancel-timer terminal property))
-         (magnus-terminal-release-process terminal)
-         ;; A replaced vterm may report its exit after a new TUI is running.
-         ;; Emacs normally detaches a dead process before its sentinel runs, so
-         ;; nil still means this captured runtime exited normally.  A different
-         ;; process in the same buffer is a replacement and must win the race.
-         (let ((current (and (buffer-live-p buffer)
-                             (get-buffer-process buffer))))
-           (when (and (eq buffer (magnus-instance-buffer instance))
-                      (or (null current) (eq terminal current)))
-             (unless (eq (magnus-instance-status instance) 'purged)
-               (magnus-instances-update instance :status 'stopped))
-             (when (and (boundp 'magnus-buffer-name)
-                        (get-buffer magnus-buffer-name))
-               (magnus-status-refresh)))))))))
-
-(defun magnus-codex--rollback-tui-spawn
-    (instance buffer process command-timer submit-timer)
-  "Roll back one failed Codex TUI launch for INSTANCE.
-BUFFER and PROCESS are the exact runtime allocated by this launch.  The timer
-arguments are startup callbacks which must not survive a synchronous failure.
-Never detach or kill a replacement process that has since claimed BUFFER."
-  (dolist (timer (list command-timer submit-timer))
-    (when (timerp timer)
-      (cancel-timer timer)))
-  (when (processp process)
-    (dolist (property '(magnus-codex-capture-timer
-                        magnus-codex-ready-timer))
-      (ignore-errors (magnus-codex--cancel-timer process property))))
-  (when (processp process)
-    (magnus-terminal-release-process process))
-  (let* ((current (and (buffer-live-p buffer)
-                       (get-buffer-process buffer)))
-         (owned (and (bufferp buffer)
-                     (eq buffer (magnus-instance-buffer instance))
-                     (or (null current) (eq process current)))))
-    ;; Detach first so deleting PROCESS cannot let its sentinel publish another
-    ;; transition.  `magnus-instances-update' mutates before running hooks, so a
-    ;; hook error is diagnostic and must not replace the startup failure.
-    (when owned
-      (condition-case err
-          (magnus-instances-update instance :buffer nil :status 'stopped)
-        (error
-         (message "Magnus: Codex startup rollback hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))
-    (when (processp process)
-      (ignore-errors (set-process-query-on-exit-flag process nil))
-      (when (process-live-p process)
-        (ignore-errors (delete-process process))))
-    ;; The buffer belongs to this allocation, but a distinct current process is
-    ;; evidence that it has been adopted as a replacement runtime.
-    (when (and (buffer-live-p buffer)
-               (let ((attached (get-buffer-process buffer)))
-                 (or (null attached) (eq attached process))))
-      (ignore-errors (kill-buffer buffer)))))
-
-(defun magnus-codex--spawn-tui (instance prompt &optional marker files-before)
-  "Launch INSTANCE's native TUI with PROMPT.
-When MARKER is non-nil, capture its new session against FILES-BEFORE."
-  (let* ((buffer-name (format "*codex:%s*" (magnus-instance-name instance)))
-         (default-directory (magnus-instance-directory instance))
-         (command (magnus-codex--tui-command instance prompt))
-         ;; Finish pure command construction before allocating a terminal so a
-         ;; malformed instance cannot strand a vterm buffer.
-         buffer
-         process
-         command-timer
-         submit-timer
-         started)
-    (unwind-protect
-        (progn
-          (setq buffer
-                (magnus-terminal-create-buffer buffer-name))
-          (setq process (get-buffer-process buffer))
-          ;; Outer lifecycle transactions consume this exact allocation if a
-          ;; later step fails after provider startup has returned successfully.
-          (when (and (consp magnus-process--transaction-runtime-buffer)
-                     (null (car magnus-process--transaction-runtime-buffer)))
-            (setcar magnus-process--transaction-runtime-buffer
-                    (cons buffer process)))
-          (unless (process-live-p process)
-            (user-error "Could not start a vterm for Codex instance `%s'"
-                        (magnus-instance-name instance)))
-          (with-current-buffer buffer
-            (setq-local magnus-codex--instance instance)
-            ;; Share the provider-neutral durable ownership tag used for exact
-            ;; terminal recovery and cleanup.
-            (setq-local magnus-process--instance-id
-                        (magnus-instance-id instance)))
-          (magnus-instances-update instance :buffer buffer :status 'running)
-          (magnus-codex--setup-tui-sentinel instance buffer)
-          (when marker
-            (magnus-codex--watch-for-session
-             process instance prompt files-before))
-          ;; Give vterm's login shell one tick before replacing it with Codex.
-          (setq command-timer
-                (run-with-timer
-                 0.1 nil
-                 (lambda ()
-                   (when (magnus-codex--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-string command))))))
-          (setq submit-timer
-                (run-with-timer
-                 0.5 nil
-                 (lambda ()
-                   (when (magnus-codex--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-return))
-                     (process-put
-                      process 'magnus-codex-ready-timer
-                      (run-with-timer
-                       magnus-codex-tui-ready-delay nil
-                       (lambda ()
-                         (when (magnus-codex--current-process-p
-                                process instance)
-                           (process-put process 'magnus-codex-ready-timer nil)
-                           (process-put process 'magnus-codex-ready t)
-                           ;; Existing queued input predates durable ready-hook
-                           ;; deliveries.  Defer the hook until that queue has
-                           ;; actually drained so an automated notice cannot
-                           ;; jump ahead of user input.
-                           (process-put
-                            process 'magnus-codex-ready-hook-pending t)
-                           (magnus-terminal-drain process)
-                           (magnus-codex--maybe-run-ready-hook process)))))))))
-          (when (and (boundp 'magnus-buffer-name)
-                     (get-buffer magnus-buffer-name))
-            (magnus-status-refresh))
-          (setq started t)
-          buffer)
-      (unless started
-        (magnus-codex--rollback-tui-spawn
-         instance buffer process command-timer submit-timer)))))
+;;; Interactive lifecycle
 
 (defun magnus-codex-start (instance &optional initial-message)
   "Start or resume Codex INSTANCE with optional INITIAL-MESSAGE."
-  (when (magnus-codex-running-p instance)
-    (user-error "Codex instance `%s' is already running"
-                (magnus-instance-name instance)))
-  (let* ((prefix (magnus-codex--command-prefix))
-         (program (car prefix)))
-    (unless (or (executable-find program)
-                (and (file-name-absolute-p program)
-                     (file-executable-p program)))
-      (user-error "Cannot find Codex executable: %s" program)))
-  (when-let ((old-buffer (magnus-instance-buffer instance)))
-    (when (buffer-live-p old-buffer)
-      (magnus-terminal--discard-buffer old-buffer)))
-  ;; A failed replacement must never leave INSTANCE pointing at its killed old
-  ;; terminal or claiming that a runtime is still live.
-  (unless (and (null (magnus-instance-buffer instance))
-               (eq (magnus-instance-status instance) 'stopped))
-    (magnus-instances-update instance :buffer nil :status 'stopped))
-  (if (magnus-instance-session-id instance)
-      (magnus-codex--spawn-tui instance initial-message)
-    (let* ((marker (magnus-codex--launch-marker instance))
-           (prompt (magnus-codex--onboarding-prompt
-                    instance initial-message marker))
-           (files-before (magnus-codex--session-files)))
-      (magnus-codex--spawn-tui instance prompt marker files-before))))
-
-(defun magnus-codex--delivery-ready-p (process)
-  "Return non-nil when PROCESS's Codex composer accepts automation."
-  (process-get process 'magnus-codex-ready))
+  (magnus-provider-tui-start
+   magnus-codex--tui-spec instance initial-message
+   (lambda (inst msg)
+     (let* ((marker (magnus-provider-tui-launch-marker inst))
+            (prompt (magnus-codex--onboarding-prompt inst msg marker))
+            (files-before (magnus-codex--session-files)))
+       (magnus-codex--spawn-tui inst prompt marker files-before)))))
 
 (defun magnus-codex-send (instance text &optional accepted scope)
-  "Queue TEXT for serialized delivery through INSTANCE's native TUI.
-When ACCEPTED is non-nil, call it only after bracketed paste and Return have
-reached vterm.  SCOPE identifies this delivery for selective cancellation and
-defaults to `codex'.  Return `submitted' for immediate submission or `queued'
-while the message is waiting for readiness, serialization, or user TUI
-ownership."
-  (let ((process (magnus-codex--tui-process instance)))
-    (unless process
-      (user-error "Codex instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (magnus-terminal-submit
-     instance text accepted
-     :ready-p #'magnus-codex--delivery-ready-p
-     :settle-delay 0.1
-     :idle #'magnus-codex--maybe-run-ready-hook
-     :scope (or scope 'codex))))
+  "Queue TEXT for serialized delivery through INSTANCE's native TUI."
+  (magnus-provider-tui-send magnus-codex--tui-spec instance text accepted scope))
 
 (defun magnus-codex-try-send (instance text &optional accepted)
-  "Try to submit ephemeral TEXT to INSTANCE without pre-queuing it.
-Call ACCEPTED only after bracketed paste and Return have both reached vterm.
-Return `submitted', `queued', or nil according to
-`magnus-terminal-try-submit'."
-  (let ((process (magnus-codex--tui-process instance)))
-    (unless process
-      (user-error "Codex instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (magnus-terminal-try-submit
-     instance text
-     :ready-p #'magnus-codex--delivery-ready-p
-     :settle-delay 0.1
-     :accepted accepted
-     :idle #'magnus-codex--maybe-run-ready-hook)))
-
-(defun magnus-codex--maybe-run-ready-hook (process)
-  "Run PROCESS's deferred ready hook once earlier input has drained."
-  (let ((instance (process-get process 'magnus-codex-instance)))
-    (when (and (process-get process 'magnus-codex-ready-hook-pending)
-               (process-get process 'magnus-codex-ready)
-               (magnus-terminal-delivery-idle-p process)
-               (magnus-codex--current-process-p process instance))
-      (process-put process 'magnus-codex-ready-hook-pending nil)
-      (condition-case err
-          (run-hook-with-args 'magnus-process-ready-hook instance)
-        (error
-         (message "Magnus: process-ready hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))))
+  "Try to submit ephemeral TEXT to INSTANCE without pre-queuing it."
+  (magnus-provider-tui-try-send magnus-codex--tui-spec instance text accepted))
 
 (defun magnus-codex-interrupt (instance)
   "Interrupt Codex INSTANCE through its native TUI."
-  (let ((buffer (magnus-instance-buffer instance)))
-    (unless (magnus-codex--tui-process instance)
-      (user-error "Codex instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (with-current-buffer buffer
-      (vterm-send-key "C-c"))))
-
-(defun magnus-codex--finish-stop (instance buffer process force)
-  "Finish stopping INSTANCE's captured BUFFER and exact PROCESS.
-FORCE selects immediate process killing.  A replacement process which has
-since claimed BUFFER is left running and remains attached to INSTANCE."
-  (when (processp process)
-    (set-process-query-on-exit-flag process nil)
-    (when (process-live-p process)
-      (if force (kill-process process) (delete-process process))))
-  ;; Deleting PROCESS can synchronously run its sentinel and lifecycle hooks.
-  ;; Resolve ownership only afterwards so a same-buffer replacement wins.
-  (when (and (buffer-live-p buffer)
-             (let ((attached (get-buffer-process buffer)))
-               (or (null attached) (eq attached process))))
-    (kill-buffer buffer))
-  (when (and (eq buffer (magnus-instance-buffer instance))
-             (or (not (buffer-live-p buffer))
-                 (let ((attached (get-buffer-process buffer)))
-                   (or (null attached) (eq attached process)))))
-    (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped :buffer nil))))
+  (magnus-provider-tui-interrupt magnus-codex--tui-spec instance))
 
 (defun magnus-codex-stop (instance &optional force)
-  "Stop Codex INSTANCE's native TUI.
-FORCE kills the terminal immediately; otherwise interrupt before closing it."
-  (let* ((buffer (magnus-instance-buffer instance))
-         (process (magnus-codex--tui-process instance)))
-    ;; Give a very short-lived session one final chance to become resumable.
-    (when (and process
-               (not (magnus-instance-session-id instance))
-               (process-get process 'magnus-codex-capture-prompt))
-      (magnus-codex--poll-session process))
-    (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped))
-    (if (and (buffer-live-p buffer) (process-live-p process))
-        (if force
-            (magnus-codex--finish-stop instance buffer process t)
-          (with-current-buffer buffer
-            (vterm-send-key "C-c"))
-          (run-with-timer 0.5 nil
-                          #'magnus-codex--finish-stop
-                          instance buffer process nil))
-      (magnus-codex--finish-stop instance buffer process force))))
+  "Stop Codex INSTANCE's native TUI."
+  (magnus-provider-tui-stop
+   instance force
+   (lambda (process)
+     (when (and (not (magnus-instance-session-id instance))
+                (process-get process 'magnus-codex-capture-prompt))
+       (magnus-codex--poll-session process)))))
 
 (defun magnus-codex-running-p (instance)
   "Return non-nil when Codex INSTANCE has a live native TUI."
-  (and (magnus-codex--tui-process instance) t))
+  (magnus-provider-tui-running-p instance))
 
 (defun magnus-codex-switch-to (instance)
   "Switch to Codex INSTANCE, resuming its TUI when necessary."
-  (unless (magnus-codex-running-p instance)
-    (magnus-codex-start instance))
-  (pop-to-buffer (magnus-instance-buffer instance)))
+  (magnus-provider-tui-switch-to instance #'magnus-codex-start))
+
+;;; Trace support
 
 (defun magnus-codex-trace-file (instance)
-  "Return the newest rollout JSONL file for Codex INSTANCE, or nil.
-Root rollout filenames contain the stable session ID, but continuation
-filenames contain a new per-launch ID.  Continuations are therefore matched
-through their first `session_meta.session_id' record."
+  "Return the newest rollout JSONL file for Codex INSTANCE, or nil."
   (when-let ((session-id (magnus-instance-session-id instance)))
     (let* ((root (magnus-codex--session-root))
            (cache-key (cons root session-id))
@@ -608,8 +343,6 @@ through their first `session_meta.session_id' record."
         (let* ((files
                 (condition-case nil
                     (if cached
-                        ;; A continuation is always created in a current date
-                        ;; directory.  Full traversal is only needed once.
                         (magnus-codex--session-files)
                       (directory-files-recursively
                        root "rollout-.*\\.jsonl\\'"))
@@ -651,9 +384,7 @@ through their first `session_meta.session_id' record."
       (message . ((content . [((type . "text") (text . ,text))]))))))
 
 (defun magnus-codex-trace-entry (_instance entry)
-  "Normalize one visible Codex rollout ENTRY for the shared trace viewer.
-Codex `response_item' records are deliberately ignored: assistant output is
-duplicated in `event_msg' records, and raw reasoning content is encrypted."
+  "Normalize one visible Codex rollout ENTRY for the shared trace viewer."
   (when (equal (alist-get 'type entry) "event_msg")
     (let* ((payload (alist-get 'payload entry))
            (event-type (alist-get 'type payload))
@@ -667,29 +398,17 @@ duplicated in `event_msg' records, and raw reasoning content is encrypted."
            (magnus-codex--canonical-trace-entry
             'assistant timestamp text)))))))
 
-(defun magnus-codex--headless-option-string (value)
-  "Return optional Codex CLI VALUE as a string."
-  (cond
-   ((null value) nil)
-   ((symbolp value) (symbol-name value))
-   ((stringp value) value)
-   (t (format "%s" value))))
+;;; Headless reviews
 
 (defun magnus-codex--headless-environment ()
   "Return an isolated environment for a nested Codex headless process."
   (magnus-environment-without
    process-environment
    '("CLAUDECODE" "CODEX_THREAD_ID" "CODEX_CI")
-   ;; Preserve CODEX_HOME and Codex/OpenAI authentication.  Only inherited
-   ;; runner identity and opposite-provider credentials are removed.
    '("ANTHROPIC_" "CLAUDE_CODE_" "CODEX_SANDBOX")))
 
 (defun magnus-codex--make-headless-review-decoder ()
-  "Return a stateful decoder for one Codex review process.
-
-`codex exec --json' may emit more than one completed agent message during a
-turn.  Codex itself defines the final response as the last such message when
-the turn completes, so each process needs an independent last-message cell."
+  "Return a stateful decoder for one Codex review process."
   (let ((last-message nil))
     (lambda (event request)
       (let* ((type (alist-get 'type event))
@@ -712,12 +431,9 @@ the turn completes, so each process needs an independent last-message cell."
          (schema-file (plist-get request :schema-file))
          (directory (plist-get request :directory))
          (prompt (plist-get request :prompt))
-         (model (magnus-codex--headless-option-string
-                 (plist-get request :model)))
-         (effort (magnus-codex--headless-option-string
-                  (plist-get request :effort)))
-         (name (magnus-codex--headless-option-string
-                (plist-get request :name))))
+         (model (magnus-headless-option-string (plist-get request :model)))
+         (effort (magnus-headless-option-string (plist-get request :effort)))
+         (name (magnus-headless-option-string (plist-get request :name))))
     (unless (and (stringp schema-file) (file-readable-p schema-file))
       (user-error "Codex headless reviews require a JSON schema file"))
     (if session-id
@@ -741,13 +457,6 @@ the turn completes, so each process needs an independent last-message cell."
               (format "model_reasoning_effort=%S" effort)))
       (if session-id
           (list "resume" session-id prompt)
-        ;; Use an ordinary exec session so the documented `exec resume' path
-        ;; can preserve reviewer continuity.  The `exec review' subcommand
-        ;; treats a custom prompt as its sole target and rejects combining it
-        ;; with --base/--commit/--uncommitted; --title requires --commit.
-        ;; Magnus already pins the immutable base/head in the detached checkout
-        ;; and PROMPT, then validates the echoed object IDs, so the built-in
-        ;; review target machinery would be redundant.
         (list prompt)))
      :environment (magnus-codex--headless-environment)
      :decoder (magnus-codex--make-headless-review-decoder)
@@ -763,19 +472,8 @@ the turn completes, so each process needs an independent last-message cell."
     (purpose (user-error "Codex does not support headless purpose `%s'"
                          purpose))))
 
-(defun magnus-codex--parse-structured-result (text)
-  "Parse Codex structured result TEXT into alists and lists."
-  (json-parse-string text
-                     :object-type 'alist
-                     :array-type 'list
-                     :null-object nil
-                     :false-object nil))
-
 (defun magnus-codex-headless-decode-event (event request &optional final-message)
-  "Normalize one Codex exec JSONL EVENT for REQUEST.
-FINAL-MESSAGE, when non-nil, is the last agent message selected for a completed
-turn by the process-local decoder returned by
-`magnus-codex--make-headless-review-decoder'."
+  "Normalize one Codex exec JSONL EVENT for REQUEST."
   (let* ((type (alist-get 'type event))
          (item (alist-get 'item event))
          (item-type (and (listp item) (alist-get 'type item)))
@@ -791,9 +489,6 @@ turn by the process-local decoder returned by
             (plist-put canonical :session-id
                        (or (alist-get 'thread_id event)
                            (alist-get 'threadId event)))))
-    ;; `codex exec' may emit prose agent messages before its schema-constrained
-    ;; final response.  Codex selects the last agent message at turn completion;
-    ;; parsing earlier messages would turn valid preambles into sticky errors.
     (when (and (equal type "turn.completed")
                (plist-get request :schema-file))
       (if (not (stringp final-message))
@@ -803,7 +498,7 @@ turn by the process-local decoder returned by
         (condition-case err
             (setq canonical
                   (plist-put canonical :structured-result
-                             (magnus-codex--parse-structured-result
+                             (magnus-headless-parse-structured-result
                               final-message)))
           (error
            (setq canonical

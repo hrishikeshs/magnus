@@ -8,31 +8,19 @@
 
 ;;; Commentary:
 
-;; Native Antigravity CLI (`agy') provider for Magnus.  Magnus launches `agy'
-;; directly inside a vterm buffer, delivers coordination messages through that
-;; terminal, discovers new conversation IDs from Antigravity's local transcript
-;; logs so archived agents can be resumed, exposes thinking/assistant traces in
-;; `magnus-trace', and supports headless `stream-json' reviews and agents.
+;; Native Antigravity CLI (`agy') provider for Magnus.  Uses
+;; `magnus-provider-tui' for vterm lifecycle/delivery and `magnus-headless' for
+;; stream-json reviews and background agents.
 
 ;;; Code:
 
 (require 'cl-lib)
-(require 'json)
 (require 'subr-x)
 (require 'magnus-environment)
+(require 'magnus-headless)
 (require 'magnus-instances)
-(require 'magnus-onboarding)
 (require 'magnus-provider)
-(require 'magnus-terminal)
-
-(declare-function magnus-status-refresh "magnus-status")
-(declare-function vterm-send-key "vterm" (key &optional shift meta ctrl))
-(declare-function vterm-send-return "vterm" ())
-(declare-function vterm-send-string "vterm" (string &optional paste-p))
-(defvar magnus-buffer-name)
-(defvar magnus-process-ready-hook nil)
-(defvar magnus-process--instance-id nil)
-(defvar magnus-process--transaction-runtime-buffer nil)
+(require 'magnus-provider-tui)
 
 (defcustom magnus-agy-executable "agy"
   "Antigravity CLI executable or command prefix used for sessions.
@@ -54,9 +42,7 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
   :group 'magnus)
 
 (defcustom magnus-agy-tui-ready-delay 1.0
-  "Seconds after launch before queued input may be sent to Antigravity.
-This protects the shell command and initial prompt from coordination messages
-arriving during startup."
+  "Seconds after launch before queued input may be sent to Antigravity."
   :type 'number
   :group 'magnus)
 
@@ -74,6 +60,31 @@ arriving during startup."
 (defun magnus-agy--command-prefix ()
   "Return configured Antigravity command as a nonempty argv prefix."
   (magnus-environment-command-prefix magnus-agy-executable "Antigravity"))
+
+(defun magnus-agy--tui-command (instance &optional initial-message)
+  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
+  (let ((session-id (magnus-instance-session-id instance)))
+    (mapconcat
+     #'shell-quote-argument
+     (append (list "exec")
+             (magnus-agy--command-prefix)
+             (when session-id (list "--resume" session-id))
+             (when (and (stringp initial-message)
+                        (not (string-empty-p initial-message)))
+               (list (format "--prompt-interactive=%s" initial-message))))
+     " ")))
+
+(defconst magnus-agy--tui-spec
+  (list :prefix "agy"
+        :label "Antigravity"
+        :scope 'agy
+        :buffer-instance-var 'magnus-agy--instance
+        :command-prefix-fn #'magnus-agy--command-prefix
+        :tui-command-fn #'magnus-agy--tui-command
+        :ready-delay-fn (lambda () magnus-agy-tui-ready-delay))
+  "Shared native-TUI descriptor for Antigravity.")
+
+;;; Conversation discovery
 
 (defun magnus-agy--brain-root ()
   "Return the root directory containing Antigravity conversation folders."
@@ -103,21 +114,6 @@ arriving during startup."
            (directory-files root nil nil t))
         (file-error nil)))))
 
-(defun magnus-agy--read-json-line ()
-  "Read the JSON object on the current line, returning nil when incomplete."
-  (condition-case nil
-      (let ((json-object-type 'alist)
-            (json-array-type 'list)
-            (json-key-type 'symbol)
-            (json-false nil)
-            (json-null nil))
-        (json-read-from-string
-         (buffer-substring-no-properties
-          (line-beginning-position) (line-end-position))))
-    (error
-     ;; Transcript lines may be observed while Antigravity is still writing.
-     nil)))
-
 (defun magnus-agy--transcript-matches-marker-p (file marker)
   "Return non-nil when transcript FILE records MARKER in an early user turn."
   (when (and (stringp marker)
@@ -130,7 +126,7 @@ arriving during startup."
           (let ((matched nil)
                 (checked 0))
             (while (and (not matched) (< checked 20) (not (eobp)))
-              (let ((record (magnus-agy--read-json-line)))
+              (let ((record (magnus-provider-tui-read-json-line)))
                 (when (and (listp record)
                            (equal (alist-get 'type record) "USER_INPUT"))
                   (setq checked (1+ checked))
@@ -154,26 +150,9 @@ arriving during startup."
              when (magnus-agy--transcript-matches-marker-p file marker)
              return id)))
 
-(defun magnus-agy--tui-process (instance)
-  "Return INSTANCE's live vterm process, or nil."
-  (when-let ((buffer (magnus-instance-buffer instance)))
-    (and (buffer-live-p buffer)
-         (let ((process (get-buffer-process buffer)))
-           (and (process-live-p process) process)))))
-
-(defun magnus-agy--current-process-p (process instance)
-  "Return non-nil when PROCESS is INSTANCE's current live terminal."
-  (eq process (magnus-agy--tui-process instance)))
-
-(defun magnus-agy--cancel-timer (process property)
-  "Cancel PROCESS timer stored under PROPERTY, if any."
-  (when-let ((timer (process-get process property)))
-    (cancel-timer timer)
-    (process-put process property nil)))
-
 (defun magnus-agy--finish-session-capture (process)
   "Release session-capture state owned by PROCESS."
-  (magnus-agy--cancel-timer process 'magnus-agy-capture-timer)
+  (magnus-provider-tui-cancel-timer process 'magnus-agy-capture-timer)
   (process-put process 'magnus-agy-capture-marker nil)
   (process-put process 'magnus-agy-ids-before nil)
   (process-put process 'magnus-agy-capture-deadline nil))
@@ -182,7 +161,7 @@ arriving during startup."
   "Capture the new Antigravity conversation ID owned by PROCESS."
   (let ((instance (process-get process 'magnus-agy-instance)))
     (cond
-     ((not (magnus-agy--current-process-p process instance))
+     ((not (magnus-provider-tui-current-process-p process instance))
       (magnus-agy--finish-session-capture process))
      ((when-let ((session-id
                   (magnus-agy--find-session-id
@@ -200,8 +179,7 @@ arriving during startup."
        (magnus-instance-name instance))))))
 
 (defun magnus-agy--watch-for-session (process instance marker ids-before)
-  "Watch PROCESS for INSTANCE's conversation matching MARKER.
-IDS-BEFORE contains conversation IDs that predate this launch."
+  "Watch PROCESS for INSTANCE's conversation matching MARKER."
   (process-put process 'magnus-agy-instance instance)
   (process-put process 'magnus-agy-capture-marker marker)
   (process-put process 'magnus-agy-ids-before ids-before)
@@ -210,300 +188,51 @@ IDS-BEFORE contains conversation IDs that predate this launch."
   (process-put process 'magnus-agy-capture-timer
                (run-at-time 0.5 0.5 #'magnus-agy--poll-session process)))
 
-(defun magnus-agy--instructions (instance)
-  "Build Magnus identity and coordination instructions for Antigravity INSTANCE."
-  (concat
-   (magnus-onboarding-prompt instance)
-   (when magnus-agy-extra-developer-instructions
-     (concat "\n\nAntigravity-specific developer instructions:\n"
-             magnus-agy-extra-developer-instructions))))
-
-(defun magnus-agy--launch-marker (instance)
-  "Return a unique session-correlation marker for INSTANCE."
-  (concat "magnus-session-marker:"
-          (secure-hash
-           'sha256
-           (format "%s:%s:%s" (magnus-instance-id instance)
-                   (float-time) (random)))))
-
-(defun magnus-agy--onboarding-prompt (instance initial-message marker)
-  "Return first-turn onboarding for INSTANCE, INITIAL-MESSAGE, and MARKER."
-  (concat
-   (magnus-agy--instructions instance)
-   (if initial-message
-       (concat "\n\nInitial task from the user:\n" initial-message)
-     (concat "\n\nNo separate task was supplied. Complete your orientation, "
-             "report that you are ready, and then wait for the user."))
-   "\n\nInternal Magnus session marker: " marker
-   ". Leave this marker in the session history; do not repeat it in replies."))
-
-(defun magnus-agy--tui-command (instance &optional initial-message)
-  "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
-  (let ((session-id (magnus-instance-session-id instance)))
-    (mapconcat
-     #'shell-quote-argument
-     (append (list "exec")
-             (magnus-agy--command-prefix)
-             (when session-id (list "--resume" session-id))
-             (when (and (stringp initial-message)
-                        (not (string-empty-p initial-message)))
-               (list (format "--prompt-interactive=%s" initial-message))))
-     " ")))
-
-(defun magnus-agy--setup-tui-sentinel (instance buffer)
-  "Track INSTANCE's interactive Antigravity process in BUFFER."
-  (when-let ((process (get-buffer-process buffer)))
-    (process-put process 'magnus-agy-instance instance)
-    (set-process-sentinel
-     process
-     (lambda (terminal _event)
-       (unless (process-live-p terminal)
-         (dolist (property '(magnus-agy-capture-timer
-                             magnus-agy-ready-timer))
-           (magnus-agy--cancel-timer terminal property))
-         (magnus-terminal-release-process terminal)
-         (let ((current (and (buffer-live-p buffer)
-                             (get-buffer-process buffer))))
-           (when (and (eq buffer (magnus-instance-buffer instance))
-                      (or (null current) (eq terminal current)))
-             (unless (eq (magnus-instance-status instance) 'purged)
-               (magnus-instances-update instance :status 'stopped))
-             (when (and (boundp 'magnus-buffer-name)
-                        (get-buffer magnus-buffer-name))
-               (magnus-status-refresh)))))))))
-
-(defun magnus-agy--rollback-tui-spawn
-    (instance buffer process command-timer submit-timer)
-  "Roll back one failed Antigravity TUI launch for INSTANCE.
-BUFFER and PROCESS are the exact runtime allocated by this launch.
-Never detach or kill a replacement process that has since claimed BUFFER."
-  (dolist (timer (list command-timer submit-timer))
-    (when (timerp timer)
-      (cancel-timer timer)))
-  (when (processp process)
-    (dolist (property '(magnus-agy-capture-timer
-                        magnus-agy-ready-timer))
-      (ignore-errors (magnus-agy--cancel-timer process property))))
-  (when (processp process)
-    (magnus-terminal-release-process process))
-  (let* ((current (and (buffer-live-p buffer)
-                       (get-buffer-process buffer)))
-         (owned (and (bufferp buffer)
-                     (eq buffer (magnus-instance-buffer instance))
-                     (or (null current) (eq process current)))))
-    (when owned
-      (condition-case err
-          (magnus-instances-update instance :buffer nil :status 'stopped)
-        (error
-         (message "Magnus: Antigravity startup rollback hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))
-    (when (processp process)
-      (ignore-errors (set-process-query-on-exit-flag process nil))
-      (when (process-live-p process)
-        (ignore-errors (delete-process process))))
-    (when (and (buffer-live-p buffer)
-               (let ((attached (get-buffer-process buffer)))
-                 (or (null attached) (eq attached process))))
-      (ignore-errors (kill-buffer buffer)))))
-
-(defun magnus-agy--spawn-tui (instance prompt &optional marker ids-before)
-  "Launch INSTANCE's native Antigravity TUI with PROMPT.
-When MARKER is non-nil, capture its new session against IDS-BEFORE."
-  (let* ((buffer-name (format "*agy:%s*" (magnus-instance-name instance)))
-         (default-directory (magnus-instance-directory instance))
-         (command (magnus-agy--tui-command instance prompt))
-         buffer
-         process
-         command-timer
-         submit-timer
-         started)
-    (unwind-protect
-        (progn
-          (setq buffer (magnus-terminal-create-buffer buffer-name))
-          (setq process (get-buffer-process buffer))
-          (when (and (consp magnus-process--transaction-runtime-buffer)
-                     (null (car magnus-process--transaction-runtime-buffer)))
-            (setcar magnus-process--transaction-runtime-buffer
-                    (cons buffer process)))
-          (unless (process-live-p process)
-            (user-error "Could not start a vterm for Antigravity instance `%s'"
-                        (magnus-instance-name instance)))
-          (with-current-buffer buffer
-            (setq-local magnus-agy--instance instance)
-            (setq-local magnus-process--instance-id
-                        (magnus-instance-id instance)))
-          (magnus-instances-update instance :buffer buffer :status 'running)
-          (magnus-agy--setup-tui-sentinel instance buffer)
-          (when marker
-            (magnus-agy--watch-for-session
-             process instance marker ids-before))
-          (setq command-timer
-                (run-with-timer
-                 0.1 nil
-                 (lambda ()
-                   (when (magnus-agy--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-string command))))))
-          (setq submit-timer
-                (run-with-timer
-                 0.5 nil
-                 (lambda ()
-                   (when (magnus-agy--current-process-p process instance)
-                     (with-current-buffer buffer
-                       (vterm-send-return))
-                     (process-put
-                      process 'magnus-agy-ready-timer
-                      (run-with-timer
-                       magnus-agy-tui-ready-delay nil
-                       (lambda ()
-                         (when (magnus-agy--current-process-p
-                                process instance)
-                           (process-put process 'magnus-agy-ready-timer nil)
-                           (process-put process 'magnus-agy-ready t)
-                           (process-put
-                            process 'magnus-agy-ready-hook-pending t)
-                           (magnus-terminal-drain process)
-                           (magnus-agy--maybe-run-ready-hook process)))))))))
-          (when (and (boundp 'magnus-buffer-name)
-                     (get-buffer magnus-buffer-name))
-            (magnus-status-refresh))
-          (setq started t)
-          buffer)
-      (unless started
-        (magnus-agy--rollback-tui-spawn
-         instance buffer process command-timer submit-timer)))))
+;;; Interactive lifecycle
 
 (defun magnus-agy-start (instance &optional initial-message)
   "Start or resume Antigravity INSTANCE with optional INITIAL-MESSAGE."
-  (when (magnus-agy-running-p instance)
-    (user-error "Antigravity instance `%s' is already running"
-                (magnus-instance-name instance)))
-  (let* ((prefix (magnus-agy--command-prefix))
-         (program (car prefix)))
-    (unless (or (executable-find program)
-                (and (file-name-absolute-p program)
-                     (file-executable-p program)))
-      (user-error "Cannot find Antigravity executable: %s" program)))
-  (when-let ((old-buffer (magnus-instance-buffer instance)))
-    (when (buffer-live-p old-buffer)
-      (magnus-terminal--discard-buffer old-buffer)))
-  (unless (and (null (magnus-instance-buffer instance))
-               (eq (magnus-instance-status instance) 'stopped))
-    (magnus-instances-update instance :buffer nil :status 'stopped))
-  (if (magnus-instance-session-id instance)
-      (magnus-agy--spawn-tui instance initial-message)
-    (let* ((marker (magnus-agy--launch-marker instance))
-           (prompt (magnus-agy--onboarding-prompt
-                    instance initial-message marker))
-           (ids-before (magnus-agy--conversation-directories)))
-      (magnus-agy--spawn-tui instance prompt marker ids-before))))
-
-(defun magnus-agy--delivery-ready-p (process)
-  "Return non-nil when PROCESS's Antigravity composer accepts automation."
-  (process-get process 'magnus-agy-ready))
-
-(defun magnus-agy--maybe-run-ready-hook (process)
-  "Run PROCESS's deferred ready hook once earlier input has drained."
-  (let ((instance (process-get process 'magnus-agy-instance)))
-    (when (and (process-get process 'magnus-agy-ready-hook-pending)
-               (process-get process 'magnus-agy-ready)
-               (magnus-terminal-delivery-idle-p process)
-               (magnus-agy--current-process-p process instance))
-      (process-put process 'magnus-agy-ready-hook-pending nil)
-      (condition-case err
-          (run-hook-with-args 'magnus-process-ready-hook instance)
-        (error
-         (message "Magnus: process-ready hook failed for %s: %s"
-                  (magnus-instance-name instance)
-                  (error-message-string err)))))))
+  (magnus-provider-tui-start
+   magnus-agy--tui-spec instance initial-message
+   (lambda (inst msg)
+     (let* ((marker (magnus-provider-tui-launch-marker inst))
+            (prompt (magnus-provider-tui-onboarding-prompt
+                     inst msg marker "Antigravity"
+                     magnus-agy-extra-developer-instructions))
+            (ids-before (magnus-agy--conversation-directories)))
+       (magnus-provider-tui-spawn
+        magnus-agy--tui-spec inst prompt
+        (lambda (proc target)
+          (magnus-agy--watch-for-session proc target marker ids-before)))))))
 
 (defun magnus-agy-send (instance text &optional accepted scope)
-  "Queue TEXT for serialized delivery through INSTANCE's native TUI.
-ACCEPTED is invoked after bracketed paste and Return reach vterm.
-SCOPE defaults to `agy'."
-  (let ((process (magnus-agy--tui-process instance)))
-    (unless process
-      (user-error "Antigravity instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (magnus-terminal-submit
-     instance text accepted
-     :ready-p #'magnus-agy--delivery-ready-p
-     :settle-delay 0.1
-     :idle #'magnus-agy--maybe-run-ready-hook
-     :scope (or scope 'agy))))
+  "Queue TEXT for serialized delivery through INSTANCE's native TUI."
+  (magnus-provider-tui-send magnus-agy--tui-spec instance text accepted scope))
 
 (defun magnus-agy-try-send (instance text &optional accepted)
-  "Try to submit ephemeral TEXT to INSTANCE without pre-queuing it.
-ACCEPTED is called once input reaches vterm."
-  (let ((process (magnus-agy--tui-process instance)))
-    (unless process
-      (user-error "Antigravity instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (magnus-terminal-try-submit
-     instance text
-     :ready-p #'magnus-agy--delivery-ready-p
-     :settle-delay 0.1
-     :accepted accepted
-     :idle #'magnus-agy--maybe-run-ready-hook)))
+  "Try to submit ephemeral TEXT to INSTANCE without pre-queuing it."
+  (magnus-provider-tui-try-send magnus-agy--tui-spec instance text accepted))
 
 (defun magnus-agy-interrupt (instance)
   "Interrupt Antigravity INSTANCE through its native TUI."
-  (let ((buffer (magnus-instance-buffer instance)))
-    (unless (magnus-agy--tui-process instance)
-      (user-error "Antigravity instance `%s' is not running"
-                  (magnus-instance-name instance)))
-    (with-current-buffer buffer
-      (vterm-send-key "C-c"))))
-
-(defun magnus-agy--finish-stop (instance buffer process force)
-  "Finish stopping INSTANCE's captured BUFFER and exact PROCESS.
-FORCE kills the process immediately; a replacement process is untouched."
-  (when (processp process)
-    (set-process-query-on-exit-flag process nil)
-    (when (process-live-p process)
-      (if force (kill-process process) (delete-process process))))
-  (when (and (buffer-live-p buffer)
-             (let ((attached (get-buffer-process buffer)))
-               (or (null attached) (eq attached process))))
-    (kill-buffer buffer))
-  (when (and (eq buffer (magnus-instance-buffer instance))
-             (or (not (buffer-live-p buffer))
-                 (let ((attached (get-buffer-process buffer)))
-                   (or (null attached) (eq attached process)))))
-    (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped :buffer nil))))
+  (magnus-provider-tui-interrupt magnus-agy--tui-spec instance))
 
 (defun magnus-agy-stop (instance &optional force)
-  "Stop Antigravity INSTANCE's native TUI.
-FORCE kills the terminal immediately; otherwise interrupt before closing it."
-  (let* ((buffer (magnus-instance-buffer instance))
-         (process (magnus-agy--tui-process instance)))
-    (when (and process
-               (not (magnus-instance-session-id instance))
-               (process-get process 'magnus-agy-capture-marker))
-      (magnus-agy--poll-session process))
-    (unless (eq (magnus-instance-status instance) 'purged)
-      (magnus-instances-update instance :status 'stopped))
-    (if (and (buffer-live-p buffer) (process-live-p process))
-        (if force
-            (magnus-agy--finish-stop instance buffer process t)
-          (with-current-buffer buffer
-            (vterm-send-key "C-c"))
-          (run-with-timer 0.5 nil
-                          #'magnus-agy--finish-stop
-                          instance buffer process nil))
-      (magnus-agy--finish-stop instance buffer process force))))
+  "Stop Antigravity INSTANCE's native TUI."
+  (magnus-provider-tui-stop
+   instance force
+   (lambda (process)
+     (when (and (not (magnus-instance-session-id instance))
+                (process-get process 'magnus-agy-capture-marker))
+       (magnus-agy--poll-session process)))))
 
 (defun magnus-agy-running-p (instance)
   "Return non-nil when Antigravity INSTANCE has a live native TUI."
-  (and (magnus-agy--tui-process instance) t))
+  (magnus-provider-tui-running-p instance))
 
 (defun magnus-agy-switch-to (instance)
   "Switch to Antigravity INSTANCE, resuming its TUI when necessary."
-  (unless (magnus-agy-running-p instance)
-    (magnus-agy-start instance))
-  (pop-to-buffer (magnus-instance-buffer instance)))
+  (magnus-provider-tui-switch-to instance #'magnus-agy-start))
 
 ;;; Trace support
 
@@ -554,14 +283,6 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
 
 ;;; Headless support
 
-(defun magnus-agy--option-string (value)
-  "Return optional CLI VALUE as a string."
-  (cond
-   ((null value) nil)
-   ((symbolp value) (symbol-name value))
-   ((stringp value) value)
-   (t (format "%s" value))))
-
 (defun magnus-agy--headless-environment ()
   "Return an isolated environment for a nested Antigravity headless process."
   (magnus-environment-without
@@ -572,13 +293,12 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
 (defun magnus-agy-headless-review-spec (request)
   "Return an Antigravity headless review launch specification for REQUEST."
   (let* ((resumed-session (plist-get request :session-id))
-         (schema-file (plist-get request :schema-file))
-         (schema-json (plist-get request :schema-json))
-         (schema (or schema-file schema-json))
-         (model (magnus-agy--option-string (plist-get request :model)))
-         (effort (magnus-agy--option-string (plist-get request :effort)))
+         (schema (or (plist-get request :schema-file)
+                     (plist-get request :schema-json)))
+         (model (magnus-headless-option-string (plist-get request :model)))
+         (effort (magnus-headless-option-string (plist-get request :effort)))
          (evidence-directory (plist-get request :evidence-directory))
-         (name (magnus-agy--option-string (plist-get request :name)))
+         (name (magnus-headless-option-string (plist-get request :name)))
          (prompt (plist-get request :prompt)))
     (unless (and (stringp schema) (not (string-empty-p schema)))
       (user-error "Antigravity headless reviews require a JSON schema"))
@@ -598,8 +318,7 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
       (when effort (list "--effort" effort))
       (when evidence-directory
         (list "--add-dir" (expand-file-name evidence-directory)))
-      (when resumed-session
-        (list "--resume" resumed-session))
+      (when resumed-session (list "--resume" resumed-session))
       (list (format "--print=%s" prompt)))
      :environment (magnus-agy--headless-environment)
      :decoder #'magnus-agy-headless-decode-event
@@ -609,9 +328,9 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
 
 (defun magnus-agy-headless-agent-spec (request)
   "Return an Antigravity fire-and-forget headless agent spec for REQUEST."
-  (let ((model (magnus-agy--option-string (plist-get request :model)))
-        (effort (magnus-agy--option-string (plist-get request :effort)))
-        (name (magnus-agy--option-string (plist-get request :name)))
+  (let ((model (magnus-headless-option-string (plist-get request :model)))
+        (effort (magnus-headless-option-string (plist-get request :effort)))
+        (name (magnus-headless-option-string (plist-get request :name)))
         (prompt (plist-get request :prompt)))
     (list
      :command
@@ -635,89 +354,9 @@ FORCE kills the terminal immediately; otherwise interrupt before closing it."
     (purpose (user-error "Antigravity does not support headless purpose `%s'"
                          purpose))))
 
-(defun magnus-agy--parse-structured-result (text)
-  "Parse Antigravity structured result TEXT into alists and lists."
-  (json-parse-string text
-                     :object-type 'alist
-                     :array-type 'list
-                     :null-object nil
-                     :false-object nil))
-
-(defun magnus-agy--assistant-text (event)
-  "Return concatenated visible assistant text from stream-json EVENT."
-  (let* ((message (alist-get 'message event))
-         (content (and (listp message) (alist-get 'content message)))
-         (blocks (cond
-                  ((vectorp content) (append content nil))
-                  ((listp content) content))))
-    (mapconcat
-     #'identity
-     (delq nil
-           (mapcar
-            (lambda (block)
-              (when (and (listp block)
-                         (equal (alist-get 'type block) "text")
-                         (stringp (alist-get 'text block)))
-                (alist-get 'text block)))
-            blocks))
-     "")))
-
 (defun magnus-agy-headless-decode-event (event request)
   "Normalize one Antigravity stream-json EVENT for REQUEST."
-  (let* ((type (alist-get 'type event))
-         (subtype (alist-get 'subtype event))
-         (status (alist-get 'status event))
-         (session-entry (or (assq 'session_id event)
-                            (assq 'conversation_id event)))
-         (structured-entry (assq 'structured_output event))
-         (result-text (or (alist-get 'result event)
-                          (alist-get 'response event)))
-         (assistant-text (and (equal type "assistant")
-                              (magnus-agy--assistant-text event)))
-         (cost-usd (alist-get 'cost_usd event))
-         (canonical (list :type (or type "unknown")
-                          :provider 'agy
-                          :raw event)))
-    (when (and (stringp assistant-text)
-               (not (string-empty-p assistant-text)))
-      (setq canonical (plist-put canonical :text assistant-text)))
-    (when (numberp cost-usd)
-      (setq canonical (plist-put canonical :cost-usd cost-usd)))
-    (when session-entry
-      (setq canonical
-            (plist-put canonical :session-id (cdr session-entry))))
-    (when structured-entry
-      (setq canonical
-            (plist-put canonical :structured-result
-                       (cdr structured-entry))))
-    (when (and (equal type "result")
-               (or (plist-get request :schema-json)
-                   (plist-get request :schema-file))
-               (not structured-entry)
-               (stringp result-text))
-      (condition-case err
-          (setq canonical
-                (plist-put canonical :structured-result
-                           (magnus-agy--parse-structured-result result-text)))
-        (error
-         (setq canonical
-               (plist-put canonical :decode-error
-                          (format "Antigravity result is not schema JSON: %s"
-                                  (error-message-string err)))))))
-    (when (equal type "result")
-      (setq canonical (plist-put canonical :terminal t))
-      (when (or (alist-get 'is_error event)
-                (and subtype (not (equal subtype "success")))
-                (and (stringp status)
-                     (not (member (upcase status) '("SUCCESS" "OK")))))
-        (setq canonical
-              (plist-put
-               canonical :error
-               (list :subtype (or subtype status)
-                     :message (or result-text
-                                  (format "Antigravity result ended as %s"
-                                          (or subtype status "an error"))))))))
-    canonical))
+  (magnus-headless-decode-stream-json 'agy "Antigravity" event request))
 
 (magnus-provider-register
  'agy
