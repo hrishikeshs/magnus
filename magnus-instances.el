@@ -34,7 +34,8 @@
   (purged-at nil :documentation "Timestamp when instance was archived (purged).")
   ;; Keep newly persisted slots at the end so existing accessor offsets remain
   ;; stable when users reload Magnus in a long-lived Emacs.
-  (kind 'interactive :documentation "Instance kind: interactive or headless."))
+  (kind 'interactive :documentation "Instance kind: interactive or headless.")
+  (predecessor-id nil :documentation "UUID of the predecessor this agent migrated from."))
 
 ;;; Registry
 
@@ -137,6 +138,14 @@ this accessor alone can fall beyond the old vector boundary."
   "Return non-nil when INSTANCE owns an interactive terminal transport."
   (eq (magnus-instance-effective-kind instance) 'interactive))
 
+(defun magnus-instance-effective-predecessor-id (instance)
+  "Return INSTANCE's predecessor UUID, or nil (safe across hot reloads)."
+  (unless (magnus-instance-p instance)
+    (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
+  (condition-case nil
+      (magnus-instance-predecessor-id instance)
+    (args-out-of-range nil)))
+
 (defun magnus-instances--validate-name (name)
   "Return display NAME, or signal when it cannot name an agent safely."
   (unless (magnus-instances-valid-name-p name)
@@ -202,7 +211,8 @@ PROPERTIES is a plist of slot names and values."
         (:provider (setf (magnus-instance-provider instance) value))
         (:session-id (setf (magnus-instance-session-id instance) value))
         (:previous-session-id (setf (magnus-instance-previous-session-id instance) value))
-        (:purged-at (setf (magnus-instance-purged-at instance) value)))))
+        (:purged-at (setf (magnus-instance-purged-at instance) value))
+        (:predecessor-id (setf (magnus-instance-predecessor-id instance) value)))))
   (run-hooks 'magnus-instances-changed-hook)
   instance)
 
@@ -239,16 +249,20 @@ Returns the new instance (not yet added to registry)."
 
 (defun magnus-instances-serialize (instance)
   "Serialize INSTANCE to a plist for persistence."
-  (list :id (magnus-instance-id instance)
-        :name (magnus-instance-name instance)
-        :directory (magnus-instance-directory instance)
-        :created-at (magnus-instance-created-at instance)
-        :provider (or (magnus-instance-provider instance) 'claude)
-        :kind (magnus-instance-effective-kind instance)
-        :session-id (magnus-instance-session-id instance)
-        :previous-session-id (magnus-instance-previous-session-id instance)
-        :status (magnus-instance-status instance)
-        :purged-at (magnus-instance-purged-at instance)))
+  (let ((predecessor-id (magnus-instance-effective-predecessor-id instance)))
+    (append
+     (list :id (magnus-instance-id instance)
+           :name (magnus-instance-name instance)
+           :directory (magnus-instance-directory instance)
+           :created-at (magnus-instance-created-at instance)
+           :provider (or (magnus-instance-provider instance) 'claude)
+           :kind (magnus-instance-effective-kind instance)
+           :session-id (magnus-instance-session-id instance)
+           :previous-session-id (magnus-instance-previous-session-id instance)
+           :status (magnus-instance-status instance)
+           :purged-at (magnus-instance-purged-at instance))
+     (when predecessor-id
+       (list :predecessor-id predecessor-id)))))
 
 (defun magnus-instances-deserialize (plist)
   "Deserialize PLIST to an instance."
@@ -269,7 +283,8 @@ Returns the new instance (not yet added to registry)."
    :status (or (plist-get plist :status) 'stopped)
    :session-id (plist-get plist :session-id)
    :previous-session-id (plist-get plist :previous-session-id)
-   :purged-at (plist-get plist :purged-at)))
+   :purged-at (plist-get plist :purged-at)
+   :predecessor-id (plist-get plist :predecessor-id)))
 
 (provide 'magnus-instances)
 ;;; magnus-instances.el ends here

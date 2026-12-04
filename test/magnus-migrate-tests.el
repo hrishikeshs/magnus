@@ -82,6 +82,12 @@
             (let ((child (magnus-migrate source :provider 'agy)))
               (should (eq archived source))
               (should (equal (magnus-instance-name child) "neon-owl"))
+              (should (equal (magnus-instance-effective-predecessor-id child)
+                             (magnus-instance-id source)))
+              (let ((round-tripped (magnus-instances-deserialize
+                                    (magnus-instances-serialize child))))
+                (should (equal (magnus-instance-effective-predecessor-id round-tripped)
+                               (magnus-instance-id source))))
               (should (eq (nth 2 created-args) 'agy))
               (should (string-search "predecessor-memory.md" (nth 3 created-args)))
               (should (string-search trace (nth 3 created-args)))

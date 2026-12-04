@@ -275,6 +275,7 @@ into `~/.magnus/forgotten-agents/' only after the successor starts cleanly."
       ((error quit)
        (ignore-errors (delete-directory (car staged) t))
        (signal (car err) (cdr err))))
+    (magnus-instances-update child :predecessor-id (magnus-instance-id source))
     ;; Successor is live; now retire the archived predecessor.
     (condition-case err
         (magnus-forget-archived-instances (list source))
