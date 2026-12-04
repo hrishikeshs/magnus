@@ -174,10 +174,6 @@ exceeds this bound."
   "Return a fresh copy of the canonical structured review schema."
   (copy-tree magnus-review-controller--result-schema))
 
-(defun magnus-review-controller--patch-path (review round)
-  "Return REVIEW ROUND's immutable patch artifact path."
-  (magnus-review-round-patch-path review round))
-
 (defun magnus-review-controller--provider (author &optional override)
   "Choose a reviewer provider for AUTHOR, honoring OVERRIDE."
   (let ((opposite
@@ -270,7 +266,7 @@ LATEST-P retains more explanatory prose for the immediately preceding round."
 (defun magnus-review-controller--review-prompt (review round &optional history)
   "Build the evidence-first prompt for REVIEW ROUND from canonical HISTORY."
   (let ((history-json (magnus-review-controller--history-json history))
-        (patch-path (magnus-review-controller--patch-path review round))
+        (patch-path (magnus-review-round-patch-path review round))
         (evidence-command
          (mapconcat
           #'shell-quote-argument
@@ -345,26 +341,22 @@ LATEST-P retains more explanatory prose for the immediately preceding round."
         ((listp value) value)
         (t (error "Review result field `%s' is not an array" field))))
 
-(defun magnus-review-controller--required-string (value field &optional max)
-  "Validate VALUE as non-empty string FIELD, bounded by MAX."
-  (unless (and (stringp value) (not (string-empty-p (string-trim value))))
+(defun magnus-review-controller--check-string
+    (value field &optional max required-p)
+  "Validate VALUE as a string for FIELD bounded by MAX.
+When REQUIRED-P is non-nil, reject nil and blank strings."
+  (cond
+   ((null value)
+    (when required-p
+      (error "Review result field `%s' must be a non-empty string" field)))
+   ((not (stringp value))
+    (error "Review result field `%s' must be %s"
+           field (if required-p "a non-empty string" "a string or null")))
+   ((and required-p (string-empty-p (string-trim value)))
     (error "Review result field `%s' must be a non-empty string" field))
-  (when (and max (> (length value) max))
-    (error "Review result field `%s' exceeds %d characters" field max))
+   ((and max (> (length value) max))
+    (error "Review result field `%s' exceeds %d characters" field max)))
   value)
-
-(defun magnus-review-controller--nullable-string (value field &optional max)
-  "Validate VALUE as nil or string FIELD, bounded by MAX."
-  (when value
-    (unless (stringp value)
-      (error "Review result field `%s' must be a string or null" field))
-    (when (and max (> (length value) max))
-      (error "Review result field `%s' exceeds %d characters" field max)))
-  value)
-
-(defun magnus-review-controller--safe-path (value)
-  "Normalize repository-relative VALUE, or return nil when unsafe."
-  (magnus-review-normalize-repository-path value))
 
 (defun magnus-review-controller--positive-integer (value field)
   "Validate VALUE as nil or a positive integer FIELD."
@@ -398,30 +390,30 @@ result.  When CANONICAL-P, preserve and validate Magnus-assigned IDs and
 anchor downgrade metadata."
   (let* ((severity (magnus-review-controller--field raw :severity))
          (kind (magnus-review-controller--field raw :kind))
-         (title (magnus-review-controller--required-string
-                 (magnus-review-controller--field raw :title) 'title 300))
-         (explanation (magnus-review-controller--required-string
+         (title (magnus-review-controller--check-string
+                 (magnus-review-controller--field raw :title) 'title 300 t))
+         (explanation (magnus-review-controller--check-string
                        (magnus-review-controller--field raw :explanation)
-                       'explanation 6000))
+                       'explanation 6000 t))
          (path-value (magnus-review-controller--field raw :path))
-         (path (magnus-review-controller--safe-path path-value))
+         (path (magnus-review-normalize-repository-path path-value))
          (line (magnus-review-controller--positive-integer
                 (magnus-review-controller--field raw :head_line) 'head_line))
          (end-line (magnus-review-controller--positive-integer
                     (magnus-review-controller--field raw :end_line) 'end_line))
-         (suggestion (magnus-review-controller--nullable-string
+         (suggestion (magnus-review-controller--check-string
                       (magnus-review-controller--field raw :suggestion)
                       'suggestion 6000))
-         (prior-id (magnus-review-controller--nullable-string
+         (prior-id (magnus-review-controller--check-string
                     (magnus-review-controller--field raw :prior_id)
                     'prior_id 100))
          (canonical-id
           (and canonical-p
-               (magnus-review-controller--required-string
-                (magnus-review-controller--field raw :id) 'id 100)))
+               (magnus-review-controller--check-string
+                (magnus-review-controller--field raw :id) 'id 100 t)))
          (anchor-status
           (and canonical-p
-               (magnus-review-controller--nullable-string
+               (magnus-review-controller--check-string
                 (magnus-review-controller--field raw :anchor_status)
                 'anchor_status 300))))
     (unless (member severity '("blocker" "major" "minor" "nit"))
@@ -485,14 +477,14 @@ anchor downgrade metadata."
   "Normalize RAW prior dispositions and account for all PRIOR-IDS."
   (let ((seen (make-hash-table :test #'equal)) normalized)
     (dolist (entry raw)
-      (let ((id (magnus-review-controller--required-string
-                 (magnus-review-controller--field entry :id) 'id 100))
+      (let ((id (magnus-review-controller--check-string
+                 (magnus-review-controller--field entry :id) 'id 100 t))
             (disposition
              (magnus-review-controller--field entry :disposition))
             (explanation
-             (magnus-review-controller--required-string
+             (magnus-review-controller--check-string
               (magnus-review-controller--field entry :explanation)
-              'explanation 3000)))
+              'explanation 3000 t)))
         (unless (gethash id prior-ids)
           (error "Disposition references unknown prior finding %s" id))
         (when (gethash id seen)
@@ -510,13 +502,17 @@ anchor downgrade metadata."
              prior-ids)
     (nreverse normalized)))
 
-(defun magnus-review-controller--normalize-string-array (value field max-item)
-  "Normalize VALUE as an array of strings for FIELD, bounded by MAX-ITEM."
-  (vconcat
-   (mapcar (lambda (item)
-             (magnus-review-controller--required-string
-              item field max-item))
-           (magnus-review-controller--array value field))))
+(defun magnus-review-controller--normalize-string-array
+    (value field max-items max-item &optional label)
+  "Normalize VALUE as at most MAX-ITEMS strings for FIELD, bounded by MAX-ITEM."
+  (let ((items (magnus-review-controller--array value field)))
+    (when (> (length items) max-items)
+      (error "Review result contains more than %d %s"
+             max-items (or label field)))
+    (vconcat
+     (mapcar (lambda (item)
+               (magnus-review-controller--check-string item field max-item t))
+             items))))
 
 (defun magnus-review-controller-normalize-result
     (review round raw &optional prior canonical-p history)
@@ -532,12 +528,10 @@ finding identities."
          (expected-base (magnus-review-scope-base-oid round))
          (expected-head (magnus-review-scope-head-oid round))
          (verdict (magnus-review-controller--field raw :verdict))
-         (summary (magnus-review-controller--required-string
+         (summary (magnus-review-controller--check-string
                    (magnus-review-controller--field raw :summary)
-                   'summary 6000))
-         (raw-findings (magnus-review-controller--array
-                        (magnus-review-controller--field raw :findings)
-                        'findings))
+                   'summary 6000 t))
+         (raw-findings (magnus-review-controller--prior-findings raw))
          (prior-findings (magnus-review-controller--prior-findings prior))
          (prior-ids (make-hash-table :test #'equal))
          (known-ids (make-hash-table :test #'equal))
@@ -628,37 +622,19 @@ finding identities."
       (findings . ,(vconcat findings))
       (prior_findings . ,(vconcat dispositions))
       (strengths
-       . ,(let ((items (magnus-review-controller--array
-                        (magnus-review-controller--field raw :strengths)
-                        'strengths)))
-            (when (> (length items) 50)
-              (error "Review result contains more than 50 strengths"))
-            (magnus-review-controller--normalize-string-array
-             items 'strengths 2000)))
+       . ,(magnus-review-controller--normalize-string-array
+           (magnus-review-controller--field raw :strengths)
+           'strengths 50 2000 "strengths"))
       (tests
-       . ,(let ((items (magnus-review-controller--array
-                        (magnus-review-controller--field raw :tests)
-                        'tests)))
-            (when (> (length items) 50)
-              (error "Review result contains more than 50 test notes"))
-            (magnus-review-controller--normalize-string-array
-             items 'tests 2000))))))
-
-(defun magnus-review-controller--artifact-bytes (path)
-  "Read exact bytes from regular, non-symlink artifact PATH."
-  (when (or (file-symlink-p path) (not (file-regular-p path)))
-    (error "Review evidence is unavailable or unsafe: %s" path))
-  (with-temp-buffer
-    (set-buffer-multibyte nil)
-    (let ((coding-system-for-read 'no-conversion))
-      (insert-file-contents-literally path))
-    (buffer-string)))
+       . ,(magnus-review-controller--normalize-string-array
+           (magnus-review-controller--field raw :tests)
+           'tests 50 2000 "test notes")))))
 
 (defun magnus-review-controller--patch (review round)
   "Return REVIEW ROUND's canonical textual diff."
   (decode-coding-string
-   (magnus-review-controller--artifact-bytes
-    (magnus-review-round-patch-path review round))
+   (magnus-review--read-artifact-bytes
+    (magnus-review-round-patch-path review round) "patch")
    'utf-8-unix))
 
 (defun magnus-review-controller--changed-paths (review round)
@@ -666,8 +642,8 @@ finding identities."
   (let ((tokens
          (split-string
           (decode-coding-string
-           (magnus-review-controller--artifact-bytes
-            (magnus-review-round-name-status-path review round))
+           (magnus-review--read-artifact-bytes
+            (magnus-review-round-name-status-path review round) "name-status")
            'utf-8-unix)
           "\0" t))
         paths)
@@ -676,9 +652,9 @@ finding identities."
              (letter (and (not (string-empty-p status)) (aref status 0))))
         (if (memq letter '(?R ?C))
             (let ((old (pop tokens)) (new (pop tokens)))
-              (push (magnus-review-controller--safe-path old) paths)
-              (push (magnus-review-controller--safe-path new) paths))
-          (push (magnus-review-controller--safe-path (pop tokens)) paths))))
+              (push (magnus-review-normalize-repository-path old) paths)
+              (push (magnus-review-normalize-repository-path new) paths))
+          (push (magnus-review-normalize-repository-path (pop tokens)) paths))))
     (delete-dups (delq nil (nreverse paths)))))
 
 (defun magnus-review-controller--patch-path-from-header (line)
@@ -824,20 +800,32 @@ shown beneath unrelated code."
   "Cancel terminal messages still queued under exact RUNTIME ownership."
   (magnus-terminal-cancel-scope runtime))
 
+(defun magnus-review-controller--cancel-runtime (runtime)
+  "Cancel timer, queued delivery, and child process owned by RUNTIME."
+  (magnus-review-controller--cancel-timer runtime)
+  (magnus-review-controller--cancel-delivery runtime)
+  (magnus-review-controller--cancel-process runtime))
+
 (defun magnus-review-controller--changed ()
   "Notify presentation code that ephemeral review state changed."
   (run-hooks 'magnus-review-controller-changed-hook))
 
 (defun magnus-review-controller--fail-runtime (runtime message)
   "Mark RUNTIME failed in memory with MESSAGE."
-  (magnus-review-controller--cancel-timer runtime)
-  (magnus-review-controller--cancel-delivery runtime)
-  (magnus-review-controller--cancel-process runtime)
+  (magnus-review-controller--cancel-runtime runtime)
   (setf (magnus-review-controller-runtime-phase runtime) 'failed
         (magnus-review-controller-runtime-error runtime)
         (magnus-review-controller--truncate-string message 12000))
   (magnus-review-controller--changed)
   runtime)
+
+(defun magnus-review-controller--run-best-effort (label function)
+  "Call FUNCTION, logging any error under LABEL without propagating."
+  (condition-case err
+      (funcall function)
+    (error
+     (message "Magnus: %s: %s" label (error-message-string err))
+     nil)))
 
 (defun magnus-review-controller--author-at-point ()
   "Return the interactive Magnus author instance at point."
@@ -1093,13 +1081,8 @@ reviewer conversation or silently creating a second open lineage."
 
 (defun magnus-review-controller--canonical-scope (review base head)
   "Validate REVIEW's author-proposed BASE and HEAD and return canonical OIDs."
-  (unless (and (stringp base) (stringp head)
-               (string-match-p
-                "\\`\\(?:[[:xdigit:]]\\{40\\}\\|[[:xdigit:]]\\{64\\}\\)\\'"
-                base)
-               (string-match-p
-                "\\`\\(?:[[:xdigit:]]\\{40\\}\\|[[:xdigit:]]\\{64\\}\\)\\'"
-                head))
+  (unless (and (magnus-review--valid-oid-p base)
+               (magnus-review--valid-oid-p head))
     (signal 'magnus-review-git-error
             (list "Author scope must use full commit object IDs")))
   (let* ((root (magnus-review-project-root review))
@@ -1326,12 +1309,29 @@ reviewer conversation or silently creating a second open lineage."
            (signal (car err) (cdr err))))
         review))))
 
+(defun magnus-review-controller--interactive-review ()
+  "Return the currently displayed review for interactive commands."
+  (or (and (fboundp 'magnus-review-ui-current-review)
+           (magnus-review-ui-current-review))
+      (user-error "No review selected")))
+
+(defun magnus-review-controller--start-round-or-fail
+    (review runtime round &optional fresh-session-p)
+  "Start REVIEW ROUND on RUNTIME, recording any startup failure in memory."
+  (condition-case err
+      (progn
+        (setf (magnus-review-controller-runtime-error runtime) nil)
+        (if fresh-session-p
+            (magnus-review-controller--start-round review runtime round t)
+          (magnus-review-controller--start-round review runtime round)))
+    (error
+     (magnus-review-controller--fail-runtime
+      runtime (error-message-string err))
+     (signal (car err) (cdr err)))))
+
 (defun magnus-review-rereview (review)
   "Ask REVIEW's author to identify the next committed review round."
-  (interactive
-   (list (or (and (fboundp 'magnus-review-ui-current-review)
-                  (magnus-review-ui-current-review))
-             (user-error "No review selected"))))
+  (interactive (list (magnus-review-controller--interactive-review)))
   (when (magnus-review-controller--runtime review)
     (user-error "Review by %s already has work in progress"
                 (magnus-review-reviewer-name review)))
@@ -1341,10 +1341,7 @@ reviewer conversation or silently creating a second open lineage."
 
 (defun magnus-review-retry (review)
   "Repeat REVIEW's disposable failed work."
-  (interactive
-   (list (or (and (fboundp 'magnus-review-ui-current-review)
-                  (magnus-review-ui-current-review))
-             (user-error "No review selected"))))
+  (interactive (list (magnus-review-controller--interactive-review)))
   (let ((runtime (magnus-review-controller--runtime review)))
     (unless (and runtime
                  (memq (magnus-review-controller-runtime-phase runtime)
@@ -1352,14 +1349,7 @@ reviewer conversation or silently creating a second open lineage."
       (user-error "Review by %s has no failed work to repeat"
                   (magnus-review-reviewer-name review)))
     (if-let ((round (magnus-review-controller-runtime-round runtime)))
-        (condition-case err
-            (progn
-              (setf (magnus-review-controller-runtime-error runtime) nil)
-              (magnus-review-controller--start-round review runtime round))
-          (error
-           (magnus-review-controller--fail-runtime
-            runtime (error-message-string err))
-           (signal (car err) (cdr err))))
+        (magnus-review-controller--start-round-or-fail review runtime round)
       (let ((author
              (or (magnus-review-controller--author-instance review)
                  (user-error "The original author instance is not loaded"))))
@@ -1370,10 +1360,7 @@ reviewer conversation or silently creating a second open lineage."
 The reviewer identity, exact committed evidence, and complete successful
 lineage remain unchanged.  A successful result replaces the lineage's prior
 provider session ID; failed execution remains ephemeral and retryable."
-  (interactive
-   (list (or (and (fboundp 'magnus-review-ui-current-review)
-                  (magnus-review-ui-current-review))
-             (user-error "No review selected"))))
+  (interactive (list (magnus-review-controller--interactive-review)))
   (let* ((runtime (magnus-review-controller--runtime review))
          (round (and runtime
                      (magnus-review-controller-runtime-round runtime))))
@@ -1382,26 +1369,16 @@ provider session ID; failed execution remains ephemeral and retryable."
                        '(failed interrupted)))
       (user-error "Review by %s has no failed candidate to restart"
                   (magnus-review-reviewer-name review)))
-    (setf (magnus-review-controller-runtime-error runtime) nil)
-    (condition-case err
-        (progn
-          (magnus-review-controller--start-round review runtime round t)
-          (message "Magnus: restarting %s in a fresh reviewer session"
-                   (magnus-review-reviewer-name review))
-          review)
-      (error
-       (magnus-review-controller--fail-runtime
-        runtime (error-message-string err))
-       (signal (car err) (cdr err))))))
+    (magnus-review-controller--start-round-or-fail review runtime round t)
+    (message "Magnus: restarting %s in a fresh reviewer session"
+             (magnus-review-reviewer-name review))
+    review))
 
 (defun magnus-review-interrupt (review &optional expected-attempt)
   "Interrupt REVIEW's disposable work.
 When EXPECTED-ATTEMPT is non-nil, it must be the exact runtime/process token
 captured by the caller before any confirmation prompt."
-  (interactive
-   (list (or (and (fboundp 'magnus-review-ui-current-review)
-                  (magnus-review-ui-current-review))
-             (user-error "No review selected"))))
+  (interactive (list (magnus-review-controller--interactive-review)))
   (let ((runtime (or (magnus-review-controller--runtime review)
                      (user-error "Review by %s has no work to interrupt"
                                  (magnus-review-reviewer-name review)))))
@@ -1415,9 +1392,7 @@ captured by the caller before any confirmation prompt."
                   '(asking-scope running))
       (user-error "Review by %s has no active work to interrupt"
                   (magnus-review-reviewer-name review)))
-    (magnus-review-controller--cancel-timer runtime)
-    (magnus-review-controller--cancel-delivery runtime)
-    (magnus-review-controller--cancel-process runtime)
+    (magnus-review-controller--cancel-runtime runtime)
     (setf (magnus-review-controller-runtime-phase runtime) 'interrupted
           (magnus-review-controller-runtime-error runtime)
           "Interrupted by user")
@@ -1653,20 +1628,15 @@ Return a plist containing the canonical `:result' and completed `:round'."
 (defun magnus-review-controller--cleanup-round (review round)
   "Best-effort removal of REVIEW ROUND's disposable checkout."
   (when (fboundp 'magnus-review-cleanup-round-checkout)
-    (condition-case err
-        (magnus-review-cleanup-round-checkout review round)
-      (error
-       (message "Magnus: could not remove disposable review checkout: %s"
-                (error-message-string err))))))
+    (magnus-review-controller--run-best-effort
+     "could not remove disposable review checkout"
+     (lambda () (magnus-review-cleanup-round-checkout review round)))))
 
 (defun magnus-review-controller--discard-candidate (review round)
   "Best-effort safe removal of unpublished REVIEW ROUND and its checkout."
-  (condition-case err
-      (magnus-review-discard-candidate review round)
-    (error
-     (message "Magnus: could not discard review candidate: %s"
-              (error-message-string err))
-     nil)))
+  (magnus-review-controller--run-best-effort
+   "could not discard review candidate"
+   (lambda () (magnus-review-discard-candidate review round))))
 
 (defun magnus-review-controller--author-message (review round result)
   "Build the best-effort author handoff for completed REVIEW ROUND RESULT."
@@ -1761,23 +1731,19 @@ Return a plist containing the canonical `:result' and completed `:round'."
                 ;; runtime merely because presentation or delivery misbehaved.
                 (remhash review-id magnus-review-controller--runtimes)
                 (magnus-review-controller--cleanup-round review round)
-                (condition-case handoff-err
-                    (magnus-review-controller--handoff
-                     review completed-round canonical)
-                  (error
-                   (message "Magnus: author handoff failed: %s"
-                            (error-message-string handoff-err))))
-                (condition-case notify-err
-                    (magnus-review-controller--notify
-                     review completed-round canonical)
-                  (error
-                   (message "Magnus: review notification failed: %s"
-                            (error-message-string notify-err))))
-                (condition-case changed-err
-                    (magnus-review-controller--changed)
-                  (error
-                   (message "Magnus: review refresh failed: %s"
-                            (error-message-string changed-err))))))))))))
+                (magnus-review-controller--run-best-effort
+                 "author handoff failed"
+                 (lambda ()
+                   (magnus-review-controller--handoff
+                    review completed-round canonical)))
+                (magnus-review-controller--run-best-effort
+                 "review notification failed"
+                 (lambda ()
+                   (magnus-review-controller--notify
+                    review completed-round canonical)))
+                (magnus-review-controller--run-best-effort
+                 "review refresh failed"
+                 #'magnus-review-controller--changed)))))))))
 
 (defun magnus-review-controller--start-round
     (review runtime round &optional fresh-session-p)
@@ -1860,9 +1826,7 @@ With FRESH-SESSION-P, omit the last durable provider session for this attempt."
 (defun magnus-review-controller-archive (review)
   "Cancel disposable work and archive completed REVIEW lineage."
   (when-let ((runtime (magnus-review-controller--runtime review)))
-    (magnus-review-controller--cancel-timer runtime)
-    (magnus-review-controller--cancel-delivery runtime)
-    (magnus-review-controller--cancel-process runtime)
+    (magnus-review-controller--cancel-runtime runtime)
     (when-let ((round (magnus-review-controller-runtime-round runtime)))
       (magnus-review-controller--discard-candidate review round))
     (remhash (magnus-review-id review) magnus-review-controller--runtimes))
@@ -1890,13 +1854,9 @@ With FRESH-SESSION-P, omit the last durable provider session for this attempt."
     (dolist (entry runtimes)
       (let ((review-id (car entry))
             (runtime (cdr entry)))
-        (magnus-review-controller--cancel-timer runtime)
-        (magnus-review-controller--cancel-delivery runtime)
-        (magnus-review-controller--cancel-process runtime)
-        (when-let* ((review
-                     (magnus-review-get review-id))
-                    (round
-                     (magnus-review-controller-runtime-round runtime)))
+        (magnus-review-controller--cancel-runtime runtime)
+        (when-let* ((review (magnus-review-get review-id))
+                    (round (magnus-review-controller-runtime-round runtime)))
           (magnus-review-controller--discard-candidate review round)))))
   (clrhash magnus-review-controller--runtimes)
   (magnus-terminal-cancel-scope 'magnus-review-controller)

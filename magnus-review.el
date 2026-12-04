@@ -250,18 +250,43 @@ does not persist its answer.")
   "Return REVIEW's completed-lineage manifest path."
   (expand-file-name "manifest.json" (magnus-review-directory review)))
 
-(defun magnus-review--positive-number (value kind)
-  "Return positive integer VALUE or signal, naming it KIND."
-  (unless (and (integerp value) (> value 0))
-    (magnus-review--signal "Invalid %s number: %S" kind value))
+(defun magnus-review--require-integer (value kind &optional allow-zero)
+  "Return integer VALUE or signal, naming it KIND."
+  (unless (and (integerp value)
+               (if allow-zero (>= value 0) (> value 0)))
+    (magnus-review--signal "Invalid %s: %S" kind value))
   value)
+
+(defun magnus-review--require-string (value kind limit &optional allow-nil)
+  "Return bounded string VALUE, naming it KIND, or signal.
+ALLOW-NIL permits nil but never an empty string."
+  (unless (or (and (stringp value) (<= 1 (length value) limit))
+              (and allow-nil (null value)))
+    (magnus-review--signal "Invalid %s: %S" kind value))
+  value)
+
+(defun magnus-review--optional-symbol (value kind)
+  "Return VALUE as a bounded optional symbol, naming it KIND."
+  (cond
+   ((null value) nil)
+   ((symbolp value) value)
+   ((and (stringp value)
+         (<= 1 (length value) 100)
+         (string-match-p "\\`[[:alnum:]_.-]+\\'" value))
+    (intern value))
+   (t (magnus-review--signal "Invalid %s: %S" kind value))))
+
+(defun magnus-review--model-value (value)
+  "Return VALUE as a bounded optional model string."
+  (when value
+    (magnus-review--require-string
+     (if (symbolp value) (symbol-name value) value) "model" 200)))
 
 (defun magnus-review--scope-component (scope)
   "Return a bounded collision-resistant managed path component for SCOPE."
   (unless (magnus-review-scope-p scope)
     (magnus-review--signal "Not a Magnus review scope: %S" scope))
-  (magnus-review--positive-number
-   (magnus-review-scope-number scope) "round")
+  (magnus-review--require-integer (magnus-review-scope-number scope) "round")
   (unless (and (magnus-review--valid-oid-p
                 (magnus-review-scope-base-oid scope))
                (magnus-review--valid-oid-p
@@ -288,25 +313,25 @@ does not persist its answer.")
    (expand-file-name "checkouts" (magnus-review-directory review))
    (magnus-review--scope-component round)))
 
+(defun magnus-review--round-file (review round filename)
+  "Return FILENAME inside REVIEW ROUND's artifact directory."
+  (expand-file-name filename (magnus-review-round-directory review round)))
+
 (defun magnus-review-round-result-path (review round)
   "Return the canonical structured result path for REVIEW ROUND."
-  (expand-file-name "result.json"
-                    (magnus-review-round-directory review round)))
+  (magnus-review--round-file review round "result.json"))
 
 (defun magnus-review-round-report-path (review round)
   "Return the rendered Markdown report path for REVIEW ROUND."
-  (expand-file-name "report.md"
-                    (magnus-review-round-directory review round)))
+  (magnus-review--round-file review round "report.md"))
 
 (defun magnus-review-round-patch-path (review round)
   "Return the immutable committed patch path for REVIEW ROUND."
-  (expand-file-name "evidence.patch"
-                    (magnus-review-round-directory review round)))
+  (magnus-review--round-file review round "evidence.patch"))
 
 (defun magnus-review-round-name-status-path (review round)
   "Return the NUL-delimited changed-path evidence path for REVIEW ROUND."
-  (expand-file-name "name-status.z"
-                    (magnus-review-round-directory review round)))
+  (magnus-review--round-file review round "name-status.z"))
 
 (defun magnus-review--ensure-private-directory (directory)
   "Create DIRECTORY if needed and require a private real directory."
@@ -447,49 +472,42 @@ candidate artifact, but never an artifact belonging to a completed round."
 
 ;;; Git scope and evidence
 
-(defun magnus-review--git-output (directory &rest arguments)
-  "Run Git in DIRECTORY with ARGUMENTS and return trimmed output."
-  (unless (executable-find "git")
-    (signal 'magnus-review-git-error (list "Git executable not found")))
-  (let ((directory (magnus-review--canonical-directory directory))
-        (process-environment (cons "LC_ALL=C" process-environment)))
-    (unless (file-directory-p directory)
-      (signal 'magnus-review-git-error
-              (list (format "Git directory does not exist: %s" directory))))
-    (with-temp-buffer
-      (let ((status (apply #'process-file "git" nil t nil
-                           "-C" directory arguments)))
-        (let ((output (string-trim-right (buffer-string))))
-          (unless (and (integerp status) (zerop status))
-            (signal 'magnus-review-git-error
-                    (list (if (string-empty-p output)
-                              (format "Git failed (%s): git %s"
-                                      status (string-join arguments " "))
-                            output))))
-          output)))))
-
-(defun magnus-review--git-output-optional (directory &rest arguments)
-  "Like `magnus-review--git-output', returning nil when Git fails."
-  (condition-case nil
-      (apply #'magnus-review--git-output directory arguments)
-    (magnus-review-git-error nil)))
-
-(defun magnus-review--git-output-raw (directory &rest arguments)
-  "Run Git in DIRECTORY and return exact unibyte stdout."
+(defun magnus-review--git-run (directory raw-p arguments)
+  "Run Git in DIRECTORY with ARGUMENTS; return raw bytes when RAW-P, else text."
   (unless (executable-find "git")
     (signal 'magnus-review-git-error (list "Git executable not found")))
   (let ((directory (magnus-review--canonical-directory directory))
         (process-environment (cons "LC_ALL=C" process-environment))
-        (coding-system-for-read 'no-conversion))
+        (coding-system-for-read (if raw-p 'no-conversion coding-system-for-read)))
+    (unless (or raw-p (file-directory-p directory))
+      (signal 'magnus-review-git-error
+              (list (format "Git directory does not exist: %s" directory))))
     (with-temp-buffer
-      (set-buffer-multibyte nil)
-      (let ((status (apply #'process-file "git" nil t nil
-                           "-C" directory arguments)))
+      (when raw-p (set-buffer-multibyte nil))
+      (let* ((status (apply #'process-file "git" nil t nil
+                            "-C" directory arguments))
+             (output (if raw-p (buffer-string) (string-trim-right (buffer-string)))))
         (unless (and (integerp status) (zerop status))
           (signal 'magnus-review-git-error
-                  (list (format "Git failed (%s): git %s"
-                                status (string-join arguments " ")))))
-        (buffer-string)))))
+                  (list (if (or raw-p (string-empty-p output))
+                            (format "Git failed (%s): git %s"
+                                    status (string-join arguments " "))
+                          output))))
+        output))))
+
+(defun magnus-review--git-output (directory &rest arguments)
+  "Run Git in DIRECTORY with ARGUMENTS and return trimmed output."
+  (magnus-review--git-run directory nil arguments))
+
+(defun magnus-review--git-output-optional (directory &rest arguments)
+  "Like `magnus-review--git-output', returning nil when Git fails."
+  (condition-case nil
+      (magnus-review--git-run directory nil arguments)
+    (magnus-review-git-error nil)))
+
+(defun magnus-review--git-output-raw (directory &rest arguments)
+  "Run Git in DIRECTORY and return exact unibyte stdout."
+  (magnus-review--git-run directory t arguments))
 
 (defun magnus-review-git-root (directory)
   "Return the canonical Git worktree root containing DIRECTORY."
@@ -825,26 +843,29 @@ round cannot target the artifacts of a completed lineage round."
            "Candidate checkout has unexpected HEAD %s" head))))
     checkout))
 
-(defun magnus-review--remove-round-checkout (review round)
-  "Strictly and idempotently remove REVIEW ROUND's verified checkout."
-  (let ((checkout (magnus-review--preflight-round-checkout review round)))
+(defun magnus-review--assert-removed (path label)
+  "Signal when PATH still exists or is a symlink after removing LABEL."
+  (when (or (file-symlink-p path) (file-exists-p path))
+    (magnus-review--signal "%s remains after removal: %s" label path))
+  t)
+
+(defun magnus-review--remove-round-checkout (review round &optional checkout)
+  "Strictly and idempotently remove REVIEW ROUND's verified CHECKOUT."
+  (let ((checkout (or checkout
+                      (magnus-review--preflight-round-checkout review round))))
     (when (file-directory-p checkout)
       (magnus-review--git-output
        (magnus-review-project-root review) "worktree" "remove" checkout))
-    (when (or (file-symlink-p checkout) (file-exists-p checkout))
-      (magnus-review--signal
-       "Review checkout remains after removal: %s" checkout))
-    t))
+    (magnus-review--assert-removed checkout "Review checkout")))
 
-(defun magnus-review--remove-candidate-round-directory (review round)
-  "Strictly and idempotently remove REVIEW ROUND's candidate artifacts."
-  (let ((directory (magnus-review--preflight-round-directory review round)))
+(defun magnus-review--remove-candidate-round-directory
+    (review round &optional directory)
+  "Strictly and idempotently remove REVIEW ROUND's candidate DIRECTORY."
+  (let ((directory (or directory
+                       (magnus-review--preflight-round-directory review round))))
     (when (file-directory-p directory)
       (delete-directory directory t))
-    (when (or (file-symlink-p directory) (file-exists-p directory))
-      (magnus-review--signal
-       "Candidate artifact directory remains after removal: %s" directory))
-    t))
+    (magnus-review--assert-removed directory "Candidate artifact directory")))
 
 (defun magnus-review-cleanup-round-checkout (review round)
   "Best-effort removal of REVIEW ROUND's reproducible detached checkout.
@@ -871,12 +892,13 @@ safe and returns non-nil."
      ;; another Emacs has just made durable.
      (magnus-review--assert-current-revision-locked review)
      (magnus-review--assert-unpublished-candidate review round)
-     ;; Preflight both trees before mutating either.  This makes a refusal leave
-     ;; every candidate artifact available for inspection.
-     (magnus-review--preflight-round-checkout review round)
-     (magnus-review--preflight-round-directory review round)
-     (magnus-review--remove-round-checkout review round)
-     (magnus-review--remove-candidate-round-directory review round)))
+     ;; Preflight both trees before mutating either so a refusal leaves every
+     ;; candidate artifact intact for inspection.
+     (let ((checkout (magnus-review--preflight-round-checkout review round))
+           (directory (magnus-review--preflight-round-directory review round)))
+       (magnus-review--remove-round-checkout review round checkout)
+       (magnus-review--remove-candidate-round-directory
+        review round directory))))
   t)
 
 ;;; Ephemeral preparation and successful publication
@@ -1020,35 +1042,6 @@ silently creating a second reviewer conversation."
                 candidate)))))
     candidate))
 
-(defun magnus-review--optional-symbol-value (value kind)
-  "Return VALUE as a bounded optional symbol, naming it KIND."
-  (cond
-   ((null value) nil)
-   ((symbolp value) value)
-   ((and (stringp value)
-         (<= 1 (length value) 100)
-         (string-match-p "\\`[[:alnum:]_.-]+\\'" value))
-    (intern value))
-   (t (magnus-review--signal "Invalid %s: %S" kind value))))
-
-(defun magnus-review--bounded-string-value
-    (value kind limit &optional allow-nil)
-  "Return bounded string VALUE, naming it KIND, or signal.
-ALLOW-NIL permits nil but never an empty string."
-  (unless (or (and (stringp value)
-                   (<= 1 (length value) limit))
-              (and allow-nil (null value)))
-    (magnus-review--signal "Invalid %s: %S" kind value))
-  value)
-
-(defun magnus-review--model-value (value)
-  "Return VALUE as a bounded optional model string."
-  (cond ((null value) nil)
-        ((symbolp value)
-         (magnus-review--bounded-string-value
-          (symbol-name value) "model" 200))
-        (t (magnus-review--bounded-string-value value "model" 200))))
-
 (cl-defun magnus-review-create
     (project-root author-instance-id author-name
                   &key id task reviewer-name reviewer-provider model effort
@@ -1069,10 +1062,9 @@ successful first round."
                  magnus-review-directory-root project-hash)
                 id)))
       (magnus-review--signal "Review ID is already in use: %s" id))
-    (magnus-review--bounded-string-value
-     author-instance-id "author instance ID" 256)
-    (magnus-review--bounded-string-value author-name "author name" 256)
-    (magnus-review--bounded-string-value reviewer-name "reviewer name" 256)
+    (magnus-review--require-string author-instance-id "author instance ID" 256)
+    (magnus-review--require-string author-name "author name" 256)
+    (magnus-review--require-string reviewer-name "reviewer name" 256)
     (when-let ((existing
                 (magnus-review-open-for-author
                  project-root author-instance-id)))
@@ -1088,12 +1080,12 @@ successful first round."
             :author-name author-name
             :reviewer-name reviewer-name
             :reviewer-provider
-            (magnus-review--optional-symbol-value reviewer-provider "provider")
+            (magnus-review--optional-symbol reviewer-provider "provider")
             :model (magnus-review--model-value model)
-            :effort (magnus-review--optional-symbol-value effort "effort")
-            :task (magnus-review--bounded-string-value task "task" 4000 t)
+            :effort (magnus-review--optional-symbol effort "effort")
+            :task (magnus-review--require-string task "task" 4000 t)
             :reviewer-expertise
-            (magnus-review--bounded-string-value
+            (magnus-review--require-string
              reviewer-expertise "reviewer expertise" 1200 t)
             :session-id nil
             :revision 0
@@ -1226,41 +1218,51 @@ reclaimed instead of permanently wedging a lineage after a crash."
             'sha256 (magnus-review-author-instance-id review)))
    (magnus-review--project-storage-directory review)))
 
+(defun magnus-review--each-project-manifest
+    (project-directory function &optional warn-context set-modes)
+  "Call FUNCTION with (REVIEW-ID MANIFEST) for each manifest in PROJECT-DIRECTORY.
+Errors are logged as warnings using WARN-CONTEXT.  When SET-MODES is non-nil,
+enforce mode 0700 on each visited review directory."
+  (dolist (entry (directory-files project-directory t "\\`[^.]" t))
+    (let* ((id (file-name-nondirectory entry))
+           (manifest (expand-file-name "manifest.json" entry)))
+      (when (and (file-directory-p entry)
+                 (not (file-symlink-p entry))
+                 (magnus-review--valid-id-p id)
+                 (file-exists-p manifest))
+        (when set-modes (set-file-modes entry #o700))
+        (condition-case error-data
+            (funcall function id manifest)
+          (error
+           (display-warning
+            'magnus-review
+            (format "Ignoring review manifest %s%s: %s"
+                    manifest (or warn-context "")
+                    (error-message-string error-data))
+            :warning)))))))
+
 (defun magnus-review--disk-open-for-author-locked (review)
   "Return another durable open lineage for REVIEW's author, if any.
 The caller must hold REVIEW's project/author lock.  Malformed unrelated
 lineages are warned about and ignored exactly as they are during normal load."
-  (let ((project-directory (magnus-review--project-storage-directory review))
-        found)
-    (dolist (entry (directory-files project-directory t "\\`[^.]" t))
-      (let* ((id (file-name-nondirectory entry))
-             (manifest (expand-file-name "manifest.json" entry)))
-        (when (and (not (string= id (magnus-review-id review)))
-                   (magnus-review--valid-id-p id)
-                   (file-directory-p entry)
-                   (not (file-symlink-p entry))
-                   (file-exists-p manifest))
-          (condition-case error-data
-              (let ((candidate
-                     (magnus-review--from-json
-                      (magnus-review--read-json-file manifest)
-                      id (magnus-review-project-hash review))))
-                (when (and
-                       (eq (magnus-review-lifecycle candidate) 'open)
-                       (string=
-                        (magnus-review-author-instance-id candidate)
-                        (magnus-review-author-instance-id review)))
-                  (if found
-                      (magnus-review--signal
-                       "Author %s has multiple durable open reviews"
-                       (magnus-review-author-name review))
-                    (setq found candidate))))
-            (error
-             (display-warning
-              'magnus-review
-              (format "Ignoring review manifest %s while checking author ownership: %s"
-                      manifest (error-message-string error-data))
-              :warning))))))
+  (let (found)
+    (magnus-review--each-project-manifest
+     (magnus-review--project-storage-directory review)
+     (lambda (id manifest)
+       (unless (string= id (magnus-review-id review))
+         (let ((candidate
+                (magnus-review--from-json
+                 (magnus-review--read-json-file manifest)
+                 id (magnus-review-project-hash review))))
+           (when (and (eq (magnus-review-lifecycle candidate) 'open)
+                      (string= (magnus-review-author-instance-id candidate)
+                               (magnus-review-author-instance-id review)))
+             (if found
+                 (magnus-review--signal
+                  "Author %s has multiple durable open reviews"
+                  (magnus-review-author-name review))
+               (setq found candidate))))))
+     " while checking author ownership")
     found))
 
 (defun magnus-review--call-with-publication-locks
@@ -1505,54 +1507,19 @@ This transition owns final artifact replacement and the manifest commit."
                              kind actual)))
   object)
 
-(defun magnus-review--require-string
-    (value kind limit &optional allow-nil)
-  "Return bounded string VALUE or signal, naming it KIND."
-  (unless (or (and (stringp value) (<= 1 (length value) limit))
-              (and allow-nil (null value)))
-    (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-  value)
-
 (defun magnus-review--valid-timestamp-p (value)
   "Return non-nil when VALUE is a finite, plausible Unix timestamp."
   (and (numberp value) (>= value 0) (< value 1000000000000)))
-
-(defun magnus-review--require-timestamp (value kind &optional allow-nil)
-  "Return timestamp VALUE or signal, naming it KIND."
-  (unless (or (magnus-review--valid-timestamp-p value)
-              (and allow-nil (null value)))
-    (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-  value)
-
-(defun magnus-review--require-integer
-    (value kind &optional allow-zero)
-  "Return integer VALUE or signal, naming it KIND."
-  (unless (and (integerp value)
-               (if allow-zero (>= value 0) (> value 0)))
-    (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-  value)
 
 (defun magnus-review--canonical-oid-p (value)
   "Return non-nil when VALUE is a canonical lowercase full Git OID."
   (and (magnus-review--valid-oid-p value)
        (string= value (downcase value))))
 
-(defun magnus-review--require-oid (value kind)
-  "Return canonical lowercase full OID VALUE or signal, naming it KIND."
-  (unless (magnus-review--canonical-oid-p value)
-    (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-  value)
-
 (defun magnus-review--valid-sha256-p (value)
   "Return non-nil when VALUE is a lowercase SHA-256 digest."
   (and (stringp value)
        (string-match-p "\\`[0-9a-f]\\{64\\}\\'" value)))
-
-(defun magnus-review--require-sha256 (value kind)
-  "Return SHA-256 VALUE or signal, naming it KIND."
-  (unless (magnus-review--valid-sha256-p value)
-    (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-  value)
 
 (defun magnus-review--validate-state (value states kind)
   "Parse string VALUE as one of STATES, naming it KIND."
@@ -1560,15 +1527,6 @@ This transition owns final artifact replacement and the manifest commit."
     (unless (memq symbol states)
       (magnus-review--signal "Invalid %s in manifest: %S" kind value))
     symbol))
-
-(defun magnus-review--optional-symbol (value kind)
-  "Parse bounded optional symbol string VALUE, naming it KIND."
-  (when value
-    (magnus-review--require-string value kind 100)
-    (unless (and (<= (length value) 100)
-                 (string-match-p "\\`[[:alnum:]_.-]+\\'" value))
-      (magnus-review--signal "Invalid %s in manifest: %S" kind value))
-    (intern value)))
 
 (defun magnus-review--round-from-json (object expected-number)
   "Deserialize completed round OBJECT, requiring EXPECTED-NUMBER."
@@ -1582,32 +1540,20 @@ This transition owns final artifact replacement and the manifest commit."
       (magnus-review--signal "Review rounds are not sequential at %S" number))
     (magnus-review-round--create
      :number number
-     :base-oid (magnus-review--require-oid
-                (alist-get 'base_oid object) "round base OID")
-     :head-oid (magnus-review--require-oid
-                (alist-get 'head_oid object) "round head OID")
-     :created-at (magnus-review--require-timestamp
-                  (alist-get 'created_at object) "round creation time")
-     :completed-at (magnus-review--require-timestamp
-                    (alist-get 'completed_at object) "round completion time")
+     :base-oid (alist-get 'base_oid object)
+     :head-oid (alist-get 'head_oid object)
+     :created-at (alist-get 'created_at object)
+     :completed-at (alist-get 'completed_at object)
      :verdict (magnus-review--validate-state
                (alist-get 'verdict object)
                magnus-review--verdict-states "round verdict")
      :read-state (magnus-review--validate-state
                   (alist-get 'read_state object)
                   magnus-review--read-states "round read state")
-     :finding-count
-     (magnus-review--require-integer
-      (alist-get 'finding_count object) "round finding count" t)
-     :result-sha256
-     (magnus-review--require-sha256
-      (alist-get 'result_sha256 object) "round result digest")
-     :patch-sha256
-     (magnus-review--require-sha256
-      (alist-get 'patch_sha256 object) "round patch digest")
-     :name-status-sha256
-     (magnus-review--require-sha256
-      (alist-get 'name_status_sha256 object) "round name-status digest"))))
+     :finding-count (alist-get 'finding_count object)
+     :result-sha256 (alist-get 'result_sha256 object)
+     :patch-sha256 (alist-get 'patch_sha256 object)
+     :name-status-sha256 (alist-get 'name_status_sha256 object))))
 
 (defun magnus-review--from-json (object &optional expected-id expected-hash)
   "Deserialize strict completed-lineage OBJECT.
@@ -1627,70 +1573,46 @@ EXPECTED-ID and EXPECTED-HASH validate its managed storage identity."
   (let* ((id (alist-get 'id object))
          (project-root (alist-get 'project_root object))
          (project-hash (alist-get 'project_hash object))
+         (rounds (alist-get 'rounds object))
          (number 0))
-    (unless (magnus-review--valid-id-p id)
-      (magnus-review--signal "Invalid review ID in manifest: %S" id))
-    (magnus-review--require-string project-root "project root" 4096)
-    (unless (string= project-root
-                     (magnus-review--canonical-directory project-root))
-      (magnus-review--signal "Project root is not canonical in manifest"))
-    (unless (and (magnus-review--valid-hash-p project-hash)
-                 (string= project-hash (downcase project-hash))
-                 (string= project-hash
-                          (magnus-review-compute-project-hash project-root)))
-      (magnus-review--signal "Project hash does not match manifest root"))
-    (when (and expected-id (not (string= expected-id id)))
+    (unless (and (stringp project-root) (<= 1 (length project-root) 4096))
+      (magnus-review--signal "Invalid project root in manifest: %S" project-root))
+    (when (and expected-id (not (equal expected-id id)))
       (magnus-review--signal "Manifest ID does not match its directory"))
-    (when (and expected-hash (not (string= expected-hash project-hash)))
+    (when (and expected-hash (not (equal expected-hash project-hash)))
       (magnus-review--signal
        "Manifest project hash does not match its directory"))
+    (unless (listp rounds)
+      (magnus-review--signal "Invalid rounds array in manifest"))
+    (magnus-review--require-integer (alist-get 'revision object) "manifest revision")
     (magnus-review--validate-invariants
      (magnus-review--create
       :id id
       :project-root project-root
       :project-hash project-hash
-      :author-instance-id
-      (magnus-review--require-string
-       (alist-get 'author_instance_id object) "author instance ID" 256)
-      :author-name
-      (magnus-review--require-string
-       (alist-get 'author_name object) "author name" 256)
-      :reviewer-name
-      (magnus-review--require-string
-       (alist-get 'reviewer_name object) "reviewer name" 256)
+      :author-instance-id (alist-get 'author_instance_id object)
+      :author-name (alist-get 'author_name object)
+      :reviewer-name (alist-get 'reviewer_name object)
       :reviewer-provider
       (magnus-review--optional-symbol
        (alist-get 'reviewer_provider object) "reviewer provider")
-      :model (magnus-review--require-string
-              (alist-get 'model object) "model" 200 t)
+      :model (let ((m (alist-get 'model object)))
+               (when m (magnus-review--require-string m "model" 200)))
       :effort (magnus-review--optional-symbol
                (alist-get 'effort object) "effort")
-      :task (magnus-review--require-string
-             (alist-get 'task object) "task" 4000 t)
-      :reviewer-expertise
-      (magnus-review--require-string
-       (alist-get 'reviewer_expertise object) "reviewer expertise" 1200 t)
-      :session-id (magnus-review--require-string
-                   (alist-get 'session_id object) "session ID" 1000 t)
-      :revision
-      (magnus-review--require-integer
-       (alist-get 'revision object) "manifest revision")
+      :task (alist-get 'task object)
+      :reviewer-expertise (alist-get 'reviewer_expertise object)
+      :session-id (alist-get 'session_id object)
+      :revision (alist-get 'revision object)
       :lifecycle (magnus-review--validate-state
                   (alist-get 'lifecycle object)
                   magnus-review--lifecycle-states "lifecycle")
-      :created-at (magnus-review--require-timestamp
-                   (alist-get 'created_at object) "creation time")
-      :updated-at (magnus-review--require-timestamp
-                   (alist-get 'updated_at object) "update time")
-      :archived-at (magnus-review--require-timestamp
-                    (alist-get 'archived_at object) "archive time" t)
-      :rounds
-      (let ((rounds (alist-get 'rounds object)))
-        (unless (listp rounds)
-          (magnus-review--signal "Invalid rounds array in manifest"))
-        (mapcar (lambda (round)
-                  (magnus-review--round-from-json round (cl-incf number)))
-                rounds))))))
+      :created-at (alist-get 'created_at object)
+      :updated-at (alist-get 'updated_at object)
+      :archived-at (alist-get 'archived_at object)
+      :rounds (mapcar (lambda (round)
+                        (magnus-review--round-from-json round (cl-incf number)))
+                      rounds)))))
 
 (defun magnus-review--validate-invariants (review)
   "Validate completed lineage invariants for REVIEW."
@@ -1700,6 +1622,7 @@ EXPECTED-ID and EXPECTED-HASH validate its managed storage identity."
                 (magnus-review-project-hash review))
                (string= (magnus-review-project-hash review)
                         (downcase (magnus-review-project-hash review)))
+               (stringp (magnus-review-project-root review))
                (string= (magnus-review-project-root review)
                         (magnus-review--canonical-directory
                          (magnus-review-project-root review)))
@@ -1707,48 +1630,37 @@ EXPECTED-ID and EXPECTED-HASH validate its managed storage identity."
                         (magnus-review-compute-project-hash
                          (magnus-review-project-root review))))
     (magnus-review--signal "Review storage identity is inconsistent"))
-  (magnus-review--bounded-string-value
+  (magnus-review--require-string
    (magnus-review-author-instance-id review) "author instance ID" 256)
-  (magnus-review--bounded-string-value
+  (magnus-review--require-string
    (magnus-review-author-name review) "author name" 256)
-  (magnus-review--bounded-string-value
+  (magnus-review--require-string
    (magnus-review-reviewer-name review) "reviewer name" 256)
-  (magnus-review--optional-symbol-value
+  (magnus-review--optional-symbol
    (magnus-review-reviewer-provider review) "reviewer provider")
   (magnus-review--model-value (magnus-review-model review))
-  (magnus-review--optional-symbol-value
-   (magnus-review-effort review) "effort")
-  (magnus-review--bounded-string-value
-   (magnus-review-task review) "task" 4000 t)
-  (magnus-review--bounded-string-value
+  (magnus-review--optional-symbol (magnus-review-effort review) "effort")
+  (magnus-review--require-string (magnus-review-task review) "task" 4000 t)
+  (magnus-review--require-string
    (magnus-review-reviewer-expertise review) "reviewer expertise" 1200 t)
-  (unless (and (integerp (magnus-review-revision review))
-               (>= (magnus-review-revision review) 0))
-    (magnus-review--signal "Invalid manifest revision"))
-  (unless (memq (magnus-review-lifecycle review)
-                magnus-review--lifecycle-states)
+  (magnus-review--require-string
+   (magnus-review-session-id review) "successful provider session ID" 1000 t)
+  (magnus-review--require-integer (magnus-review-revision review) "manifest revision" t)
+  (unless (memq (magnus-review-lifecycle review) magnus-review--lifecycle-states)
     (magnus-review--signal "Invalid review lifecycle"))
-  (unless (and (magnus-review--valid-timestamp-p
-                (magnus-review-created-at review))
-               (magnus-review--valid-timestamp-p
-                (magnus-review-updated-at review))
-               (<= (magnus-review-created-at review)
-                   (magnus-review-updated-at review)))
-    (magnus-review--signal "Invalid review timestamps"))
-  (if (eq (magnus-review-lifecycle review) 'archived)
-      (unless (and (magnus-review--valid-timestamp-p
-                    (magnus-review-archived-at review))
-                   (<= (magnus-review-created-at review)
-                       (magnus-review-archived-at review))
-                   (<= (magnus-review-archived-at review)
-                       (magnus-review-updated-at review)))
-        (magnus-review--signal "Archived review lacks archive timestamp"))
-    (when (magnus-review-archived-at review)
-      (magnus-review--signal "Open review has archive timestamp")))
-  (when (and (magnus-review-session-id review)
-             (not (and (stringp (magnus-review-session-id review))
-                       (<= 1 (length (magnus-review-session-id review)) 1000))))
-    (magnus-review--signal "Invalid successful provider session ID"))
+  (let ((created (magnus-review-created-at review))
+        (updated (magnus-review-updated-at review))
+        (archived (magnus-review-archived-at review)))
+    (unless (and (magnus-review--valid-timestamp-p created)
+                 (magnus-review--valid-timestamp-p updated)
+                 (<= created updated))
+      (magnus-review--signal "Invalid review timestamps"))
+    (if (eq (magnus-review-lifecycle review) 'archived)
+        (unless (and (magnus-review--valid-timestamp-p archived)
+                     (<= created archived updated))
+          (magnus-review--signal "Archived review lacks archive timestamp"))
+      (when archived
+        (magnus-review--signal "Open review has archive timestamp"))))
   (unless (proper-list-p (magnus-review-rounds review))
     (magnus-review--signal "Review rounds must be a proper list"))
   (let ((number 0))
@@ -1768,16 +1680,14 @@ EXPECTED-ID and EXPECTED-HASH validate its managed storage identity."
                    (magnus-review--valid-timestamp-p
                     (magnus-review-round-completed-at round))
                    (<= (magnus-review-scope-created-at round)
-                       (magnus-review-round-completed-at round))
-                   (<= (magnus-review-round-completed-at round)
+                       (magnus-review-round-completed-at round)
                        (magnus-review-updated-at review)))
         (magnus-review--signal "Round %d has invalid timestamps" number))
       (unless (and (memq (magnus-review-round-verdict round)
                          magnus-review--verdict-states)
                    (memq (magnus-review-round-read-state round)
                          magnus-review--read-states))
-        (magnus-review--signal "Round %d is not successfully published"
-                               number))
+        (magnus-review--signal "Round %d is not successfully published" number))
       (unless (and (integerp (magnus-review-round-finding-count round))
                    (>= (magnus-review-round-finding-count round) 0)
                    (magnus-review--valid-sha256-p
@@ -1862,26 +1772,23 @@ No operation after the atomic manifest rename is allowed to signal."
 KIND is one of `result', `patch', or `name-status'."
   (unless (and (magnus-review-p review) (magnus-review-round-p round))
     (magnus-review--signal "Verified artifacts require a completed round"))
-  (pcase kind
-    ('result
-     (magnus-review--verify-bytes
-      (magnus-review--read-artifact-bytes
-       (magnus-review-round-result-path review round)
-       "result" magnus-review-max-result-bytes)
-      (magnus-review-round-result-sha256 round) "result"))
-    ('patch
-     (magnus-review--verify-bytes
-      (magnus-review--read-artifact-bytes
-       (magnus-review-round-patch-path review round)
-       "patch" magnus-review-max-evidence-bytes)
-      (magnus-review-round-patch-sha256 round) "patch"))
-    ('name-status
-     (magnus-review--verify-bytes
-      (magnus-review--read-artifact-bytes
-       (magnus-review-round-name-status-path review round)
-       "name-status" magnus-review-max-evidence-bytes)
-      (magnus-review-round-name-status-sha256 round) "name-status"))
-    (_ (magnus-review--signal "Unknown review artifact kind: %S" kind))))
+  (pcase-let ((`(,path ,sha ,limit ,label)
+               (pcase kind
+                 ('result
+                  (list (magnus-review-round-result-path review round)
+                        (magnus-review-round-result-sha256 round)
+                        magnus-review-max-result-bytes "result"))
+                 ('patch
+                  (list (magnus-review-round-patch-path review round)
+                        (magnus-review-round-patch-sha256 round)
+                        magnus-review-max-evidence-bytes "patch"))
+                 ('name-status
+                  (list (magnus-review-round-name-status-path review round)
+                        (magnus-review-round-name-status-sha256 round)
+                        magnus-review-max-evidence-bytes "name-status"))
+                 (_ (magnus-review--signal "Unknown review artifact kind: %S" kind)))))
+    (magnus-review--verify-bytes
+     (magnus-review--read-artifact-bytes path label limit) sha label)))
 
 (defun magnus-review--result-from-verified-bytes (review round bytes)
   "Parse and validate verified result BYTES for REVIEW ROUND."
@@ -1910,8 +1817,8 @@ KIND is one of `result', `patch', or `name-status'."
                (head_oid . ,(magnus-review-scope-head-oid round))))
       (unless (equal (alist-get (car entry) envelope) (cdr entry))
         (magnus-review--signal "Review result has the wrong %s" (car entry))))
-    (magnus-review--require-timestamp
-     (alist-get 'created_at envelope) "result creation time")
+    (unless (magnus-review--valid-timestamp-p (alist-get 'created_at envelope))
+      (magnus-review--signal "Invalid result creation time in artifact"))
     (let* ((result (alist-get 'result envelope))
            (verdict (and (listp result) (alist-get 'verdict result)))
            (findings-entry (and (listp result) (assq 'findings result)))
@@ -2028,27 +1935,12 @@ execution is never restored."
                      (not (file-symlink-p project-entry))
                      (magnus-review--valid-hash-p project-hash))
             (set-file-modes project-entry #o700)
-            (dolist (review-entry
-                     (directory-files project-entry t "\\`[^.]" t))
-              (let* ((review-id (file-name-nondirectory review-entry))
-                     (manifest
-                      (expand-file-name "manifest.json" review-entry)))
-                (when (and (file-directory-p review-entry)
-                           (not (file-symlink-p review-entry))
-                           (magnus-review--valid-id-p review-id)
-                           (file-exists-p manifest))
-                  (set-file-modes review-entry #o700)
-                  (condition-case error-data
-                      (progn
-                        (magnus-review-load-file
-                         manifest review-id project-hash)
-                        (cl-incf loaded))
-                    (error
-                     (display-warning
-                      'magnus-review
-                      (format "Ignoring review manifest %s: %s"
-                              manifest (error-message-string error-data))
-                      :warning))))))))))
+            (magnus-review--each-project-manifest
+             project-entry
+             (lambda (review-id manifest)
+               (magnus-review-load-file manifest review-id project-hash)
+               (cl-incf loaded))
+             nil t)))))
     (setq magnus-reviews
           (sort magnus-reviews
                 (lambda (left right)
