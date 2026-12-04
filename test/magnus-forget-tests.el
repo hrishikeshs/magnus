@@ -18,9 +18,7 @@
          (magnus-coord--buffer-ticks (make-hash-table :test #'equal))
          (magnus-coord--last-nudge (make-hash-table :test #'equal))
          (magnus-coord--presence-states (make-hash-table :test #'equal))
-         (magnus-coord--context-warned (make-hash-table :test #'equal))
-         (magnus-coord--attention-data (make-hash-table :test #'equal))
-         (magnus-coord--attention-save-timer nil)
+         (magnus-coord--last-visit (make-hash-table :test #'equal))
          (magnus-coord--presence-retry-timer nil)
          (magnus-background--queue nil)
          (magnus-background--active nil)
@@ -58,8 +56,6 @@
            (magnus-state-file (expand-file-name "magnus/state.el" root))
            (magnus-agents-index-file
             (expand-file-name "magnus/agents-index.el" root))
-           (magnus-attention-data-file
-            (expand-file-name "magnus/attention.el" root))
            (instance
             (magnus-test-forget--instance project "agent-1" "calm-owl"))
            (home (magnus-test-forget--home instance))
@@ -86,9 +82,7 @@
             (puthash "agent-1" 'tick magnus-coord--buffer-ticks)
             (puthash "agent-1" 12 magnus-coord--last-nudge)
             (puthash "agent-1" 'presence magnus-coord--presence-states)
-            (puthash "agent-1" t magnus-coord--context-warned)
-            (puthash "calm-owl" '(:visits (1.0) :messages 2)
-                     magnus-coord--attention-data)
+            (puthash "calm-owl" 1.0 magnus-coord--last-visit)
             (with-current-buffer terminal
               (setq-local magnus-process--instance-id "agent-1"))
             (with-current-buffer trace
@@ -140,19 +134,15 @@
             (should-not (gethash "agent-1" magnus-health--state))
             (dolist (table (list magnus-coord--buffer-ticks
                                  magnus-coord--last-nudge
-                                 magnus-coord--presence-states
-                                 magnus-coord--context-warned))
+                                 magnus-coord--presence-states))
               (should-not (gethash "agent-1" table)))
-            (should-not (gethash "calm-owl" magnus-coord--attention-data))
+            (should-not (gethash "calm-owl" magnus-coord--last-visit))
             (should-not magnus--agents-index)
             (should-not (buffer-live-p terminal))
             (should-not (buffer-live-p trace))
             ;; Empty persistent caches must stay empty after a restart.
             (should (equal
                      (magnus-test-forget--read-form magnus-agents-index-file)
-                     nil))
-            (should (equal
-                     (magnus-test-forget--read-form magnus-attention-data-file)
                      nil)))
         (when (buffer-live-p terminal) (kill-buffer terminal))
         (when (buffer-live-p trace) (kill-buffer trace))
@@ -178,8 +168,6 @@
            (magnus-state-file (expand-file-name "magnus/state.el" root))
            (magnus-agents-index-file
             (expand-file-name "magnus/agents-index.el" root))
-           (magnus-attention-data-file
-            (expand-file-name "magnus/attention.el" root))
            (first (magnus-test-forget--instance project "agent-1" "calm-owl"))
            (second (magnus-test-forget--instance project "agent-2" "swift-hare"))
            (changed 0))
@@ -223,8 +211,6 @@
            (magnus-state-file (expand-file-name "magnus/state.el" root))
            (magnus-agents-index-file
             (expand-file-name "magnus/agents-index.el" root))
-           (magnus-attention-data-file
-            (expand-file-name "magnus/attention.el" root))
            (forgotten
             (magnus-test-forget--instance project "agent-1" "calm-owl"))
            (existing
@@ -366,8 +352,6 @@
            (magnus-state-file (expand-file-name "magnus/state.el" root))
            (magnus-agents-index-file
             (expand-file-name "magnus/agents-index.el" root))
-           (magnus-attention-data-file
-            (expand-file-name "magnus/attention.el" root))
            (first
             (magnus-test-forget--instance project "agent-1" "calm-owl"))
            (second

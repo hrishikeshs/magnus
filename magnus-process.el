@@ -46,14 +46,6 @@
   "Hook run when an interactive agent can receive automated input.
 Functions are called with the ready `magnus-instance' as their sole argument.")
 
-(defvar magnus-process--claude-session-id-support-cache
-  (make-hash-table :test #'equal)
-  "Claude executable path to cached `--session-id' support result.")
-
-(defvar magnus-process--legacy-session-launches
-  (make-hash-table :test #'equal)
-  "Physical project roots with an unresolved legacy Claude launch.")
-
 (defvar magnus-process--transaction-runtime-buffer nil
   "Dynamic one-cell list recording an exact (BUFFER . PROCESS) owner.")
 
@@ -167,57 +159,10 @@ without an intermediate interactive shell composer."
             "[\n\r]+" " "
             (magnus-process--onboarding-message instance summon-context))))))
 
-(defun magnus-process--claude-session-id-supported-p ()
-  "Return non-nil when the configured Claude CLI supports `--session-id'.
-Probe each resolved executable at most once per Emacs session.  A failed probe
-conservatively selects the legacy unique-delta capture path."
-  (let* ((prefix (magnus-process--claude-command-prefix))
-         (program (or (executable-find (car prefix)) (car prefix)))
-         (missing (make-symbol "not-probed"))
-         (cached (gethash prefix
-                          magnus-process--claude-session-id-support-cache
-                          missing)))
-    (if (not (eq cached missing))
-        (eq cached 'supported)
-      (let ((supported
-             (condition-case err
-                 (with-temp-buffer
-                   (and (eq 0 (apply #'call-process program nil t nil
-                                     (append (cdr prefix) '("--help"))))
-                        (goto-char (point-min))
-                        (re-search-forward
-                         "\\(?:^\\|[[:space:]]\\)--session-id\\(?:[=[:space:]]\\|$\\)"
-                         nil t)))
-               (error
-                (message "Magnus: could not probe Claude session-ID support: %s"
-                         (error-message-string err))
-                nil))))
-        (puthash prefix (if supported 'supported 'unsupported)
-                 magnus-process--claude-session-id-support-cache)
-        (and supported t)))))
-
 (defun magnus-process--fresh-claude-session-id ()
   "Return a fresh UUID v4 candidate for one interactive Claude launch."
   (require 'magnus-provider-claude)
   (magnus-claude--fresh-session-id))
-
-(defun magnus-process--reserve-legacy-session-launch (directory token)
-  "Reserve legacy session inference in DIRECTORY for launch TOKEN."
-  (let* ((key (magnus-coord--normalized-directory directory))
-         (existing (gethash key magnus-process--legacy-session-launches)))
-    (when existing
-      (user-error
-       "A fresh legacy Claude launch is already resolving in %s; wait for its session capture"
-       directory))
-    (puthash key token magnus-process--legacy-session-launches)
-    token))
-
-(defun magnus-process--release-legacy-session-launch (directory token)
-  "Release DIRECTORY's legacy launch reservation when owned by TOKEN."
-  (when token
-    (let ((key (magnus-coord--normalized-directory directory)))
-      (when (eq (gethash key magnus-process--legacy-session-launches) token)
-        (remhash key magnus-process--legacy-session-launches)))))
 
 (defun magnus-process--discard-created-runtime
     (instance external &optional owner-runtime)
@@ -391,40 +336,20 @@ When INITIAL-MESSAGE is non-nil, include it in the native TUI's first turn."
                      default-directory)))
     (read-directory-name "Directory: " default nil t)))
 
-(defun magnus-process--spawn (instance)
-  "Spawn a Claude Code process for INSTANCE."
+(defun magnus-process--spawn-local (instance command &optional after-spawn-fn)
+  "Spawn a local Claude vterm for INSTANCE running COMMAND.
+When AFTER-SPAWN-FN is non-nil, call it with (BUFFER OWNER-PROCESS) as the
+final step before committing the launch."
   (let* ((name (magnus-instance-name instance))
          (directory (magnus-instance-directory instance))
          (buffer-name (format "*claude:%s*" name))
          (default-directory directory)
-         (explicit-session-p
-          (magnus-process--claude-session-id-supported-p))
-         (candidate-session-id
-          (when explicit-session-p
-            (magnus-process--fresh-claude-session-id)))
-         (legacy-launch-token
-          (unless explicit-session-p
-            (cons instance (make-symbol "legacy-claude-launch"))))
-         (command
-          (magnus-process--claude-command-with-onboarding
-           instance
-           (when candidate-session-id
-             (list "--session-id" candidate-session-id))
-           magnus--summon-context))
-         sessions-before
          ready-timer
          buffer
          owner-process
          spawned)
     (unwind-protect
         (progn
-          (when legacy-launch-token
-            (magnus-process--reserve-legacy-session-launch
-             directory legacy-launch-token)
-            (setq sessions-before
-                  (magnus-process--list-sessions directory)))
-          ;; Make onboarding part of process launch.  A user can visit the
-          ;; native TUI immediately without racing a delayed Magnus paste.
           (setq buffer
                 (magnus-terminal-create-command-buffer buffer-name command))
           (setq owner-process (get-buffer-process buffer))
@@ -435,28 +360,34 @@ When INITIAL-MESSAGE is non-nil, include it in the native TUI's first turn."
           (magnus-instances-update instance
                                    :buffer buffer
                                    :status 'running)
-          ;; Set up process sentinel.
           (magnus-process--setup-sentinel instance buffer)
-          ;; Readiness notification is separate from first-turn ordering.  Keep
-          ;; the existing delayed hook, fenced to this exact runtime, while the
-          ;; argv already owns Claude's first turn.
           (setq ready-timer
                 (run-with-timer 5 nil #'magnus-process--run-ready-hook
                                 instance buffer owner-process))
-          ;; Watch for a new session to appear.  This is deliberately last, so
-          ;; no later synchronous failure can orphan a successful watcher.
-          (magnus-process--watch-for-session
-           instance directory sessions-before candidate-session-id buffer
-           legacy-launch-token owner-process)
+          (when after-spawn-fn
+            (funcall after-spawn-fn buffer owner-process))
           (setq spawned t)
           buffer)
       (unless spawned
         (when (timerp ready-timer)
           (cancel-timer ready-timer))
         (magnus-process--discard-created-runtime
-         instance nil (and buffer (cons buffer owner-process)))
-        (magnus-process--release-legacy-session-launch
-         directory legacy-launch-token)))))
+         instance nil (and buffer (cons buffer owner-process)))))))
+
+(defun magnus-process--spawn (instance)
+  "Spawn a fresh Claude Code process for INSTANCE with an explicit session ID."
+  (let* ((directory (magnus-instance-directory instance))
+         (candidate-session-id (magnus-process--fresh-claude-session-id))
+         (command
+          (magnus-process--claude-command-with-onboarding
+           instance
+           (list "--session-id" candidate-session-id)
+           magnus--summon-context)))
+    (magnus-process--spawn-local
+     instance command
+     (lambda (buffer owner-process)
+       (magnus-process--watch-for-session
+        instance directory candidate-session-id buffer owner-process)))))
 
 (defun magnus-process--agent-memory-path (instance)
   "Return the memory file path for INSTANCE.
@@ -486,51 +417,16 @@ summon context when the agent was brought back by another agent."
                         prev-session))))
     (magnus-onboarding-prompt instance prev-trace summon-context)))
 
-(defun magnus-process--onboarding-new (name summon-context &optional instance)
-  "Generate onboarding for a new agent NAME.
-SUMMON-CONTEXT is a plist with :sender and :reason, or nil.
-INSTANCE is accepted for internal callers; legacy callers are resolved by NAME."
-  (let ((candidate (or instance (magnus-instances-get-by-name name))))
-    (magnus-onboarding-build
-     (if candidate
-         (magnus-instance-id candidate)
-       nil)
-     name
-     :directory (if candidate
-                    (magnus-instance-directory candidate)
-                  default-directory)
-     :provider (if candidate
-                   (magnus-instance-provider candidate)
-                 'claude)
-     :returning nil
-     :summon-context summon-context)))
-
-(defun magnus-process--list-sessions (directory)
-  "List all session IDs for DIRECTORY.
-Extracts IDs from .jsonl filenames in the project directory."
-  (let* ((project-hash (magnus-process--project-hash directory))
-         (sessions-dir (expand-file-name
-                        (concat "projects/" project-hash)
-                        (expand-file-name ".claude" (getenv "HOME")))))
-    (when (file-directory-p sessions-dir)
-      (mapcar (lambda (f) (file-name-sans-extension f))
-              (directory-files sessions-dir nil "\\.jsonl$")))))
-
 (defun magnus-process--watch-for-session
-    (instance directory sessions-before &optional candidate-session-id
-              owner-buffer legacy-launch-token owner-process)
-  "Watch for a new session to appear for INSTANCE in DIRECTORY.
-SESSIONS-BEFORE is the list of sessions that existed before spawning.
-When CANDIDATE-SESSION-ID is non-nil, watch only its exact JSONL file.
-OWNER-BUFFER identifies the launch allowed to persist the captured session.
-LEGACY-LAUNCH-TOKEN serializes old-CLI inference within one physical project.
-OWNER-PROCESS distinguishes a later process reusing the same terminal buffer.
-Uses both filenotify and polling fallback for robustness."
+    (instance directory candidate-session-id
+              &optional owner-buffer owner-process)
+  "Watch for CANDIDATE-SESSION-ID's JSONL file for INSTANCE in DIRECTORY.
+OWNER-BUFFER and OWNER-PROCESS identify the launch allowed to persist the
+captured session.  Uses both filenotify and polling fallback."
   (let* ((project-hash (magnus-process--project-hash directory))
          (sessions-dir (expand-file-name
                         (concat "projects/" project-hash)
                         (expand-file-name ".claude" (getenv "HOME")))))
-    ;; Ensure directory exists before watching
     (unless (file-directory-p sessions-dir)
       (make-directory sessions-dir t))
     (let* ((descriptor nil)
@@ -540,34 +436,26 @@ Uses both filenotify and polling fallback for robustness."
            (detect-fn
             (lambda ()
               (magnus-process--detect-new-session
-               instance directory sessions-before
+               instance directory
                (list descriptor poll-timer cleanup-timer)
                candidate-session-id
                (or owner-buffer (magnus-instance-buffer instance))
-               legacy-launch-token
                owner-process))))
       (unwind-protect
           (progn
-            ;; Primary: file-notify watcher.
             (setq descriptor
                   (file-notify-add-watch
                    sessions-dir '(change)
                    (lambda (_event) (funcall detect-fn))))
-            ;; Fallback: poll every 5 seconds.
             (setq poll-timer
                   (run-with-timer 5 5 detect-fn))
-            ;; Final cleanup after 120 seconds.
             (setq cleanup-timer
                   (run-with-timer
                    120 nil
                    (lambda ()
                      (magnus-process--cleanup-session-watch
-                      (list descriptor poll-timer nil))
-                     (magnus-process--release-legacy-session-launch
-                      directory legacy-launch-token))))
+                      (list descriptor poll-timer nil)))))
             (setq watching t)
-            ;; Close the race where Claude creates its JSONL before the file
-            ;; notification watcher is fully installed.
             (funcall detect-fn))
         (unless watching
           (when descriptor
@@ -575,9 +463,7 @@ Uses both filenotify and polling fallback for robustness."
           (when (timerp poll-timer)
             (cancel-timer poll-timer))
           (when (timerp cleanup-timer)
-            (cancel-timer cleanup-timer))
-          (magnus-process--release-legacy-session-launch
-           directory legacy-launch-token))))))
+            (cancel-timer cleanup-timer)))))))
 
 (defun magnus-process--cleanup-session-watch (resources)
   "Release file notification and timer RESOURCES for a session watcher."
@@ -615,13 +501,10 @@ session file created during normal shutdown."
    (expand-file-name ".claude" (getenv "HOME"))))
 
 (defun magnus-process--detect-new-session
-    (instance directory sessions-before resources
-              &optional candidate-session-id owner-buffer
-              legacy-launch-token owner-process)
-  "Try to detect a new session for INSTANCE in DIRECTORY.
-SESSIONS-BEFORE is the pre-spawn session list.  RESOURCES is
-a list of (descriptor poll-timer cleanup-timer) to clean up.
-CANDIDATE-SESSION-ID selects exact-file capture for a supporting CLI.
+    (instance directory resources candidate-session-id
+              &optional owner-buffer owner-process)
+  "Detect CANDIDATE-SESSION-ID's JSONL for INSTANCE in DIRECTORY.
+RESOURCES is a list of (descriptor poll-timer cleanup-timer) to clean up.
 OWNER-BUFFER and OWNER-PROCESS must still identify INSTANCE's launch before any
 ID is persisted."
   (let* ((instance (magnus-process--current-instance instance))
@@ -630,54 +513,23 @@ ID is persisted."
      ((not (magnus-process--session-watch-owner-p
             instance directory owner owner-process))
       (magnus-process--cleanup-session-watch resources)
-      (magnus-process--release-legacy-session-launch
-       directory legacy-launch-token)
       'stale)
      ((magnus-instance-session-id instance)
       (magnus-process--cleanup-session-watch resources)
-      (magnus-process--release-legacy-session-launch
-       directory legacy-launch-token)
       'settled)
-     (candidate-session-id
-      (when (file-exists-p
-             (magnus-process--session-candidate-path
-              directory candidate-session-id))
-        (unwind-protect
-            (progn
-              (magnus-instances-update
-               instance :session-id candidate-session-id)
-              (message "Captured session %s for %s"
-                       candidate-session-id
-                       (magnus-instance-name instance))
-              'captured)
-          (magnus-process--cleanup-session-watch resources)
-          (magnus-process--release-legacy-session-launch
-           directory legacy-launch-token))))
-     (t
-      (let* ((sessions-after (magnus-process--list-sessions directory))
-             (new-sessions
-              (cl-set-difference sessions-after sessions-before
-                                 :test #'string=)))
-        (cond
-         ((= 1 (length new-sessions))
-          (let ((session-id (car new-sessions)))
-            (unwind-protect
-                (progn
-                  (magnus-instances-update instance :session-id session-id)
-                  (message "Captured legacy session %s for %s"
-                           session-id (magnus-instance-name instance))
-                  'captured)
-              (magnus-process--cleanup-session-watch resources)
-              (magnus-process--release-legacy-session-launch
-               directory legacy-launch-token))))
-         ((> (length new-sessions) 1)
-          (message
-           "Magnus: ambiguous Claude session capture for %s; leaving unresolved"
-           (magnus-instance-name instance))
-          (magnus-process--cleanup-session-watch resources)
-          (magnus-process--release-legacy-session-launch
-           directory legacy-launch-token)
-          'ambiguous)))))))
+     ((and candidate-session-id
+           (file-exists-p
+            (magnus-process--session-candidate-path
+             directory candidate-session-id)))
+      (unwind-protect
+          (progn
+            (magnus-instances-update
+             instance :session-id candidate-session-id)
+            (message "Captured session %s for %s"
+                     candidate-session-id
+                     (magnus-instance-name instance))
+            'captured)
+        (magnus-process--cleanup-session-watch resources))))))
 
 (defun magnus-process--create-vterm-buffer (buffer-name)
   "Create a vterm buffer with BUFFER-NAME.
@@ -751,26 +603,25 @@ Maps \\`keyboard-quit' to send ESC, since Emacs intercepts the real ESC key."
                (or (null attached) (eq attached process))))
     (kill-buffer buffer)))
 
+(defun magnus-process--stop-local (instance &optional force)
+  "Stop INSTANCE's local process gracefully, or forcefully when FORCE is non-nil."
+  (when-let ((buffer (magnus-instance-buffer instance)))
+    (when (buffer-live-p buffer)
+      (let ((process (get-buffer-process buffer)))
+        (when (and process (process-live-p process))
+          (cond
+           (force (kill-process process))
+           ((magnus-process--headless-p instance) (interrupt-process process))
+           (t (with-current-buffer buffer (vterm-send-key "C-c")))))
+        (run-with-timer
+         1 nil #'magnus-process--finish-local-stop buffer process)))))
+
 (defun magnus-process-kill (instance &optional force)
   "Kill the agent process for INSTANCE.
 If FORCE is non-nil, forcefully terminate."
   (if (magnus-provider-external-p instance)
       (magnus-provider-call instance 'stop force)
-    (when-let ((buffer (magnus-instance-buffer instance)))
-      (when (buffer-live-p buffer)
-        (let ((process (get-buffer-process buffer)))
-          (when (and process (process-live-p process))
-            (if force
-                (kill-process process)
-              ;; Graceful exit: SIGINT for headless, C-c for vterm
-              (if (magnus-process--headless-p instance)
-                  (interrupt-process process)
-                (with-current-buffer buffer
-                  (vterm-send-key "C-c")))))
-          ;; Give the captured process time to exit, then clean up only that
-          ;; runtime.  Another process may claim the same buffer meanwhile.
-          (run-with-timer
-           1 nil #'magnus-process--finish-local-stop buffer process))))
+    (magnus-process--stop-local instance force)
     (magnus-instances-update instance :status 'stopped :buffer nil)))
 
 (defun magnus-process-archive (instance)
@@ -778,34 +629,16 @@ If FORCE is non-nil, forcefully terminate."
 The session ID is preserved so the agent can be resurrected later
   via `magnus-process-resurrect-purged'."
   (if (magnus-provider-external-p instance)
-      (progn
-        (magnus-provider-call instance 'stop)
-        (magnus-instances-update instance
-                                 :status 'purged
-                                 :buffer nil
-                                 :purged-at (float-time))
-        ;; Record the archived status before the last agent releases the
-        ;; project's coordination watcher.
-        (magnus-coord-unregister-agent
-         (magnus-instance-directory instance) instance))
-    ;; Graceful stop (same as kill, but we keep the instance)
-    (when-let ((buffer (magnus-instance-buffer instance)))
-      (when (buffer-live-p buffer)
-        (let ((process (get-buffer-process buffer)))
-          (when (and process (process-live-p process))
-            (if (magnus-process--headless-p instance)
-                (interrupt-process process)
-              (with-current-buffer buffer
-                (vterm-send-key "C-c"))))
-          (run-with-timer
-           1 nil #'magnus-process--finish-local-stop buffer process))))
-    (magnus-instances-update instance
-                             :status 'purged
-                             :buffer nil
-                             :purged-at (float-time))
-    ;; Keep coordination ordering identical across local and external providers.
-    (magnus-coord-unregister-agent
-     (magnus-instance-directory instance) instance))
+      (magnus-provider-call instance 'stop)
+    (magnus-process--stop-local instance))
+  (magnus-instances-update instance
+                           :status 'purged
+                           :buffer nil
+                           :purged-at (float-time))
+  ;; Record the archived status before the last agent releases the project's
+  ;; coordination watcher.
+  (magnus-coord-unregister-agent
+   (magnus-instance-directory instance) instance)
   ;; Index expertise tags asynchronously for every provider.
   (magnus--agents-index-update instance))
 
@@ -934,43 +767,36 @@ No conversational turn is injected for an archive lifecycle change."
                 (error-message-string err))))))))
     instance))
 
-(defun magnus-process-suspend (instance)
-  "Suspend the Claude Code process for INSTANCE.
-Sends SIGTSTP to pause the process.  Use `magnus-process-resume' to continue."
+(defun magnus-process--signal-local
+    (instance signal status label external-label headless-label)
+  "Send POSIX SIGNAL to local interactive INSTANCE and publish STATUS."
   (when (magnus-provider-external-p instance)
-    (user-error "Suspend is not supported by the `%s' provider"
-                (magnus-instance-provider instance)))
+    (user-error "%s is not supported by the `%s' provider"
+                external-label (magnus-instance-provider instance)))
   (when (magnus-process--headless-p instance)
-    (user-error "Headless task '%s' cannot be suspended"
-                (magnus-instance-name instance)))
+    (user-error "Headless task '%s' cannot be %s"
+                (magnus-instance-name instance) headless-label))
   (when-let ((buffer (magnus-instance-buffer instance)))
     (when (buffer-live-p buffer)
       (when-let ((process (get-buffer-process buffer)))
         (when (process-live-p process)
-          (signal-process process 'SIGTSTP)
-          (magnus-instances-update instance :status 'suspended)
+          (signal-process process signal)
+          (magnus-instances-update instance :status status)
           (when (get-buffer magnus-buffer-name)
             (magnus-status-refresh))
-          (message "Suspended %s" (magnus-instance-name instance)))))))
+          (message "%s %s" label (magnus-instance-name instance)))))))
+
+(defun magnus-process-suspend (instance)
+  "Suspend the Claude Code process for INSTANCE.
+Sends SIGTSTP to pause the process.  Use `magnus-process-resume' to continue."
+  (magnus-process--signal-local
+   instance 'SIGTSTP 'suspended "Suspended" "Suspend" "suspended"))
 
 (defun magnus-process-resume (instance)
   "Resume a suspended Claude Code process for INSTANCE.
 Sends SIGCONT to continue the process."
-  (when (magnus-provider-external-p instance)
-    (user-error "Process resume is not supported by the `%s' provider"
-                (magnus-instance-provider instance)))
-  (when (magnus-process--headless-p instance)
-    (user-error "Headless task '%s' cannot be resumed interactively"
-                (magnus-instance-name instance)))
-  (when-let ((buffer (magnus-instance-buffer instance)))
-    (when (buffer-live-p buffer)
-      (when-let ((process (get-buffer-process buffer)))
-        (when (process-live-p process)
-          (signal-process process 'SIGCONT)
-          (magnus-instances-update instance :status 'running)
-          (when (get-buffer magnus-buffer-name)
-            (magnus-status-refresh))
-          (message "Resumed %s" (magnus-instance-name instance)))))))
+  (magnus-process--signal-local
+   instance 'SIGCONT 'running "Resumed" "Process resume" "resumed interactively"))
 
 (defun magnus-process-suspended-p (instance)
   "Return non-nil if INSTANCE is suspended."
@@ -1175,41 +1001,8 @@ underscores with hyphens."
 Process restart and archive resurrection inject no conversational turn."
   (unless (and (stringp session-id) (not (string-empty-p session-id)))
     (user-error "A Claude session ID is required for transparent resume"))
-  (let* ((name (magnus-instance-name instance))
-         (directory (magnus-instance-directory instance))
-         (buffer-name (format "*claude:%s*" name))
-         (default-directory directory)
-         (command (magnus-process--claude-command "--resume" session-id))
-         buffer
-         owner-process
-         ready-timer
-         spawned)
-    (unwind-protect
-        (progn
-          (setq buffer
-                (magnus-terminal-create-command-buffer buffer-name command))
-          (setq owner-process (get-buffer-process buffer))
-          (magnus-process--record-transaction-runtime buffer owner-process)
-          (with-current-buffer buffer
-            (setq-local magnus-process--instance-id
-                        (magnus-instance-id instance)))
-          (magnus-instances-update instance
-                                   :buffer buffer
-                                   :status 'running)
-          (magnus-process--setup-sentinel instance buffer)
-          ;; Resuming the existing conversation needs no first turn.  This
-          ;; timer only publishes the delayed readiness notification.
-          (setq ready-timer
-                (run-with-timer
-                 5 nil #'magnus-process--run-ready-hook
-                 instance buffer owner-process))
-          (setq spawned t)
-          buffer)
-      (unless spawned
-        (when (timerp ready-timer)
-          (cancel-timer ready-timer))
-        (magnus-process--discard-created-runtime
-         instance nil (and buffer (cons buffer owner-process)))))))
+  (magnus-process--spawn-local
+   instance (magnus-process--claude-command "--resume" session-id)))
 
 ;;; Instance interaction
 

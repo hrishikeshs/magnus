@@ -420,17 +420,11 @@
 (ert-deftest magnus-coord-integration-reminders-run-housekeeping-while-idle ()
   "Periodic maintenance is independent of whether nudges are suppressed."
   (let ((magnus-coord--user-idle-p t)
-        trimmed tidied checked)
+        trimmed)
     (cl-letf (((symbol-function 'magnus-coord-trim-all)
-               (lambda () (setq trimmed t)))
-              ((symbol-function 'magnus-coord--maybe-tidy)
-               (lambda () (setq tidied t)))
-              ((symbol-function 'magnus-coord-check-context-all)
-               (lambda () (setq checked t))))
+               (lambda () (setq trimmed t))))
       (magnus-coord--send-reminders))
-    (should trimmed)
-    (should tidied)
-    (should checked)))
+    (should trimmed)))
 
 (ert-deftest magnus-coord-integration-reminder-uses-custom-control-paths ()
   "Reminder prompts safely name the configured coordination journal."
@@ -449,43 +443,8 @@
                      (lambda (_instance) t))
                     ((symbol-function 'magnus-coord-nudge-agent)
                      (lambda (_instance text _source) (setq prompt text)))
-                    ((symbol-function 'magnus-coord-trim-all) #'ignore)
-                    ((symbol-function 'magnus-coord-check-context-all) #'ignore)
-                    ((symbol-function 'magnus-coord--maybe-tidy) #'ignore))
+                    ((symbol-function 'magnus-coord-trim-all) #'ignore))
             (magnus-coord--send-reminders))
-          (should prompt)
-          (should
-           (string-match-p
-            (regexp-quote
-             (prin1-to-string (magnus-coord-display-file directory)))
-            prompt))
-          (should-not (string-match-p (regexp-quote ".magnus-coord.md")
-                                      prompt)))
-      (delete-directory directory t))))
-
-(ert-deftest magnus-coord-integration-tidy-uses-custom-control-paths ()
-  "Tidy prompts safely name the configured coordination journal."
-  (let* ((directory (make-temp-file "magnus-coord-tidy-paths-" t))
-         (magnus-coord-file "control/team journal.md")
-         (file (magnus-coord-file-path directory))
-         (instance (magnus-instances-create directory "tidy-agent" 'codex))
-         (magnus-instances (list instance))
-         (magnus-coord-tidy-size-threshold 0)
-         (magnus-coord--last-tidy-time nil)
-         prompt)
-    (unwind-protect
-        (progn
-          (make-directory (file-name-directory file) t)
-          (with-temp-file file (insert "large enough"))
-          (setf (magnus-instance-status instance) 'running)
-          (cl-letf (((symbol-function 'magnus-coord-agent-busy-p)
-                     (lambda (_instance) nil))
-                    ((symbol-function 'magnus-coord-agent-quiescent-p)
-                     (lambda (_instance) t))
-                    ((symbol-function 'magnus-coord-nudge-agent)
-                     (lambda (_instance text _source) (setq prompt text)))
-                    ((symbol-function 'magnus-coord-add-log) #'ignore))
-            (magnus-coord--maybe-tidy))
           (should prompt)
           (should
            (string-match-p

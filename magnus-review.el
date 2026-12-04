@@ -24,6 +24,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
+(require 'magnus-environment)
 (require 'magnus-instances)
 
 (defgroup magnus-review nil
@@ -343,31 +344,13 @@ does not persist its answer.")
 (defun magnus-review--atomic-write-string (file contents &optional coding)
   "Write CONTENTS atomically to FILE with mode 0600.
 CODING defaults to `utf-8-unix'; use `no-conversion' for Git byte evidence."
-  (let ((directory (file-name-directory file)) temporary write-error)
-    (magnus-review--ensure-private-directory directory)
-    (when (file-symlink-p file)
-      (magnus-review--signal "Refusing to overwrite symlink: %s" file))
-    (when (file-directory-p file)
-      (magnus-review--signal "Refusing to overwrite directory: %s" file))
-    (setq temporary
-          (make-temp-file (expand-file-name ".magnus-review-tmp-" directory)))
-    (unwind-protect
-        (condition-case err
-            (progn
-              (let ((coding-system-for-write (or coding 'utf-8-unix)))
-                (write-region contents nil temporary nil 'quiet))
-              (set-file-modes temporary #o600)
-              (rename-file temporary file t)
-              (setq temporary nil))
-          (error (setq write-error err)))
-      (when (and temporary (file-exists-p temporary))
-        (condition-case cleanup-error
-            (delete-file temporary)
-          (error
-           (unless write-error
-             (setq write-error cleanup-error))))))
-    (when write-error
-      (signal (car write-error) (cdr write-error)))))
+  (magnus-review--ensure-private-directory (file-name-directory file))
+  (when (file-symlink-p file)
+    (magnus-review--signal "Refusing to overwrite symlink: %s" file))
+  (when (file-directory-p file)
+    (magnus-review--signal "Refusing to overwrite directory: %s" file))
+  (magnus-environment-atomic-write
+   file contents ".magnus-review-tmp-" (or coding 'utf-8-unix) #o600))
 
 (defun magnus-review-prepare-artifact-path (review path)
   "Prepare private directories for REVIEW artifact PATH and return PATH."

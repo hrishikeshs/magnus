@@ -22,6 +22,7 @@
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
+(require 'magnus-environment)
 (require 'magnus-instances)
 (require 'magnus-provider)
 (require 'magnus-background)
@@ -123,18 +124,7 @@ Older entries are trimmed automatically.  Set to nil to disable."
                  (const :tag "Unlimited" nil))
   :group 'magnus)
 
-(defcustom magnus-coord-tidy-size-threshold 20480
-  "File size in bytes above which an agent is asked to tidy the coord file.
-When the coordination file exceeds this size, a random quiescent agent
-is asked to consolidate the Discoveries and Decisions sections.
-Set to nil to disable."
-  :type '(choice (integer :tag "Bytes")
-                 (const :tag "Disabled" nil))
-  :group 'magnus)
-
 (put 'magnus-coord-log-max-entries 'safe-local-variable
-     (lambda (v) (or (null v) (integerp v))))
-(put 'magnus-coord-tidy-size-threshold 'safe-local-variable
      (lambda (v) (or (null v) (integerp v))))
 
 (defun magnus-coord--dir-local-value (var dir)
@@ -156,31 +146,13 @@ is coalesced until its terminal can accept it.  Set to nil to disable."
                  (const :tag "Disabled" nil))
   :group 'magnus)
 
-(defcustom magnus-coord-context-warn-threshold 0.80
-  "Context utilization ratio at which to warn an agent.
-When an agent's context usage exceeds this fraction of the
-maximum window, a memory consolidation warning is sent.
-Set to nil to disable.  Default is 0.80 (80%)."
-  :type '(choice (float :tag "Ratio (0.0-1.0)")
-                 (const :tag "Disabled" nil))
-  :group 'magnus)
-
-(defcustom magnus-coord-context-max-tokens 200000
-  "Maximum context window size in tokens.
-Used to calculate context utilization percentage."
-  :type 'integer
-  :group 'magnus)
-
 ;;; Atomic file writes
 
 (defun magnus-coord--write-file-atomic (file)
   "Write the current buffer to FILE atomically.
 Writes to a temporary file in the same directory, then renames.
 This prevents partial reads when agents write concurrently."
-  (let ((tmp (make-temp-file
-              (expand-file-name ".magnus-coord-tmp" (file-name-directory file)))))
-    (write-region (point-min) (point-max) tmp nil 'quiet)
-    (rename-file tmp file t)))
+  (magnus-environment-atomic-write file (buffer-string) ".magnus-coord-tmp"))
 
 ;;; Sending messages to agents
 
@@ -305,114 +277,37 @@ coordination-file path.")
 (defvar magnus-coord--reminder-index 0
   "Index into the rotating reminder templates.")
 
-;;; Attention pattern learning
+;;; Visit tracking
 
-(defvar magnus-coord--attention-data (make-hash-table :test 'equal)
-  "Hash: agent-name -> plist (:visits (FLOAT-TIME...) :messages INTEGER).
-Visit timestamps are kept newest-first, max 50 entries.
-Persists across sessions for adaptive nudge intervals.")
-
-(defvar magnus-coord--attention-save-timer nil
-  "Debounced timer for saving attention data.")
-
-(defvar magnus-attention-data-file)
-
-(defun magnus-coord--record-visit (agent-name)
-  "Record a user visit to AGENT-NAME.
-Debounced: only records if last visit was more than 30 seconds ago."
-  (let* ((data (or (gethash agent-name magnus-coord--attention-data)
-                   (list :visits nil :messages 0)))
-         (visits (plist-get data :visits))
-         (last-visit (car visits)))
-    (when (or (null last-visit) (> (- (float-time) last-visit) 30))
-      (puthash agent-name
-               (plist-put data :visits
-                          (seq-take (cons (float-time) visits) 50))
-               magnus-coord--attention-data)
-      (magnus-coord--schedule-attention-save))))
-
-(defun magnus-coord--adaptive-interval (agent-name)
-  "Return adaptive nudge interval for AGENT-NAME in seconds.
-Matches the user's visiting rhythm.  Agents visited frequently
-get shorter intervals (matching the pace).  Agents rarely visited
-get longer intervals (up to the default)."
-  (let* ((data (gethash agent-name magnus-coord--attention-data))
-         (visits (plist-get data :visits))
-         (default (or magnus-coord-reminder-interval 600)))
-    (if (and visits (>= (length visits) 3))
-        (let* ((recent (seq-take visits 10))
-               (intervals (cl-mapcar (lambda (a b) (- a b))
-                                     recent (cdr recent)))
-               (avg (/ (apply #'+ intervals) (float (length intervals)))))
-          (min default (max 300 (round (* avg 1.5)))))
-      default)))
+(defvar magnus-coord--last-visit (make-hash-table :test 'equal)
+  "Hash: agent-name -> float-time of the user's most recent buffer visit.")
 
 (defun magnus-coord--neglected-p (instance)
-  "Return non-nil if INSTANCE is overdue for user attention.
-Compares time since last visit against twice the adaptive interval."
+  "Return non-nil if INSTANCE has gone unvisited for twice the reminder interval."
   (when (eq (magnus-instance-status instance) 'running)
-    (let* ((name (magnus-instance-name instance))
-           (data (gethash name magnus-coord--attention-data))
-           (visits (plist-get data :visits))
-           (last-visit (car visits))
-           (interval (magnus-coord--adaptive-interval name)))
-      (and last-visit
-           (> (- (float-time) last-visit) (* interval 2))))))
+    (when-let ((last-visit (gethash (magnus-instance-name instance)
+                                    magnus-coord--last-visit)))
+      (> (- (float-time) last-visit)
+         (* 2 (or magnus-coord-reminder-interval 600))))))
 
 (defun magnus-coord--on-buffer-focus (_frame)
   "Record when the user switches to an agent's buffer."
   (let ((buf (window-buffer (selected-window))))
     (dolist (instance (magnus-instances-list))
       (when (eq buf (magnus-instance-buffer instance))
-        (magnus-coord--record-visit (magnus-instance-name instance))))))
+        (puthash (magnus-instance-name instance)
+                 (float-time)
+                 magnus-coord--last-visit)))))
 
 (defun magnus-coord-setup-attention-tracking ()
-  "Start tracking user attention patterns."
+  "Start tracking user visits to agent buffers."
   (add-hook 'window-buffer-change-functions
             #'magnus-coord--on-buffer-focus))
 
 (defun magnus-coord-stop-attention-tracking ()
-  "Stop tracking user attention patterns."
+  "Stop tracking user visits to agent buffers."
   (remove-hook 'window-buffer-change-functions
                #'magnus-coord--on-buffer-focus))
-
-;;; Attention persistence
-
-(defun magnus-coord--schedule-attention-save ()
-  "Schedule a debounced save of attention data."
-  (when magnus-coord--attention-save-timer
-    (cancel-timer magnus-coord--attention-save-timer))
-  (setq magnus-coord--attention-save-timer
-        (run-with-idle-timer 5 nil #'magnus-coord-attention-save)))
-
-(defun magnus-coord-attention-save ()
-  "Save attention data to disk."
-  (setq magnus-coord--attention-save-timer nil)
-  (when (bound-and-true-p magnus-attention-data-file)
-    (let ((alist nil)
-          (directory (file-name-directory magnus-attention-data-file)))
-      (maphash (lambda (k v) (push (cons k v) alist))
-               magnus-coord--attention-data)
-      (unless (file-directory-p directory)
-        (make-directory directory t))
-      (with-temp-file magnus-attention-data-file
-        (insert ";; Magnus attention data - do not edit manually\n")
-        (pp alist (current-buffer))))))
-
-(defun magnus-coord-attention-load ()
-  "Load attention data from disk."
-  (when (and (bound-and-true-p magnus-attention-data-file)
-             (file-exists-p magnus-attention-data-file))
-    (condition-case nil
-        (let ((alist (with-temp-buffer
-                       (insert-file-contents magnus-attention-data-file)
-                       (goto-char (point-min))
-                       (read (current-buffer)))))
-          (clrhash magnus-coord--attention-data)
-          (dolist (entry alist)
-            (puthash (car entry) (cdr entry) magnus-coord--attention-data)))
-      (error
-       (message "Magnus: failed to load attention data")))))
 
 (defvar magnus-coord--user-idle-p nil
   "Non-nil when the user has been detected as AFK.
@@ -460,10 +355,7 @@ Suppressed entirely when AFK or DND is on."
       (setq magnus-coord--reminder-index
             (1+ magnus-coord--reminder-index))))
   ;; Housekeeping still runs while reminders are suppressed.
-  (magnus-coord-trim-all)
-  ;; Check context utilization (runs even when idle/active)
-  (magnus-coord-check-context-all)
-  (magnus-coord--maybe-tidy))
+  (magnus-coord-trim-all))
 
 ;;; Log trimming
 
@@ -530,70 +422,6 @@ Keep at most `magnus-coord-log-max-entries' timestamped entries."
                 (magnus-instances-list)))))
     (dolist (dir dirs)
       (magnus-coord-trim-log dir))))
-
-;;; Intelligent coord file tidying
-
-(defvar magnus-coord--last-tidy-time nil
-  "Alist of (directory . timestamp) for last tidy request, for debouncing.")
-
-(defun magnus-coord--maybe-tidy ()
-  "Ask a random idle agent to tidy the coord file if it has grown too large.
-Checks each project directory's coordination file against
-`magnus-coord-tidy-size-threshold' and, when exceeded, picks a
-random quiescent agent to consolidate the Discoveries and Decisions
-sections.  Debounced to at most once per hour per directory."
-  (let ((dirs (delete-dups
-               (mapcar
-                (lambda (instance)
-                  (magnus-coord--normalized-directory
-                   (magnus-instance-directory instance)))
-                (magnus-instances-list)))))
-    (dolist (dir dirs)
-      (let ((file (magnus-coord-file-path dir))
-            (threshold (magnus-coord--dir-local-value
-                        'magnus-coord-tidy-size-threshold dir)))
-        (when (and threshold
-                   (file-exists-p file)
-                   (> (file-attribute-size (file-attributes file))
-                      threshold)
-                     (let ((last (alist-get dir magnus-coord--last-tidy-time
-                                            nil nil #'equal)))
-                       (or (null last)
-                           (> (- (float-time) last) 3600))))
-            (let ((candidates
-                   (cl-remove-if-not
-                    (lambda (inst)
-                      (and (magnus-coord--same-directory-p
-                            (magnus-instance-directory inst) dir)
-                           (eq (magnus-instance-status inst) 'running)
-                           (not (magnus-coord-agent-busy-p inst))
-                           (magnus-coord-agent-quiescent-p inst)))
-                    (magnus-instances-list))))
-              (when candidates
-                (let ((chosen (nth (random (length candidates)) candidates)))
-                  (setf (alist-get dir magnus-coord--last-tidy-time
-                                   nil nil #'equal)
-                        (float-time))
-                  (magnus-coord-nudge-agent
-                   chosen
-                   (format
-                    (concat
-                     "The coordination file is getting large. Please tidy it up: "
-                     "read %S, then in the Discoveries section "
-                     "remove entries that are outdated or already captured in "
-                     "code and commits, merge related entries, and keep only "
-                     "what is still useful for agents working on this project. "
-                     "In the Decisions section remove decisions that have been "
-                     "fully implemented or are no longer relevant and keep "
-                     "active architectural decisions. Do not touch the Active "
-                     "Work or Log sections. Be aggressive about trimming — a "
-                     "shorter file is more useful than a comprehensive one.")
-                    (magnus-coord-display-file dir))
-                   "Magnus")
-                  (magnus-coord-add-log
-                   dir "Magnus"
-                   (format "Asked %s to tidy the coordination file"
-                           (magnus-instance-name chosen)))))))))))
 
 ;;; AFK detection
 
@@ -871,7 +699,6 @@ no part of TEXT, so Magnus may replace the presence transition safely."
 (declare-function magnus-process--agent-memory-path "magnus-process")
 (declare-function magnus-process--agent-busy-path "magnus-process")
 (declare-function magnus-process--ensure-agent-dir "magnus-process")
-(declare-function magnus-process--session-jsonl-path "magnus-process")
 (declare-function magnus-process-create "magnus-process")
 
 (defun magnus-coord--on-user-idle ()
@@ -902,102 +729,18 @@ Coalesces pending lifecycle state and re-arms the idle timer."
   ;; Re-arm the idle timer for the next AFK period
   (magnus-coord--start-idle-watch))
 
-;;; Context window monitoring
-
-(defvar magnus-coord--context-warned (make-hash-table :test 'equal)
-  "Hash table of instance-id to t for agents already warned about context.
-Cleared when the agent's session changes (restart or compaction).")
-
 (defun magnus-coord-forget-instance-state (instance)
-  "Forget transient and adaptive coordination state owned by INSTANCE.
+  "Forget transient coordination state owned by INSTANCE.
 Project-wide coordination history, watchers, retrospectives, and message
 deduplication remain intact."
   (let ((id (magnus-instance-id instance))
         (name (magnus-instance-name instance)))
     (dolist (table (list magnus-coord--buffer-ticks
                          magnus-coord--last-nudge
-                         magnus-coord--presence-states
-                         magnus-coord--context-warned))
+                         magnus-coord--presence-states))
       (remhash id table))
-    (remhash name magnus-coord--attention-data)
-    (magnus-coord--maintain-presence-retry)
-    (when (timerp magnus-coord--attention-save-timer)
-      (cancel-timer magnus-coord--attention-save-timer)
-      (setq magnus-coord--attention-save-timer nil))
-    (magnus-coord-attention-save)))
-
-(defun magnus-coord-check-context-all ()
-  "Check context utilization for all running agents.
-Warns agents approaching the context window limit."
-  (when magnus-coord-context-warn-threshold
-    (dolist (instance (magnus-instances-list))
-      (when (eq (magnus-instance-status instance) 'running)
-        (condition-case err
-            (magnus-coord--check-context-one instance)
-          (error (message "Magnus: context check error for %s: %s"
-                          (magnus-instance-name instance)
-                          (error-message-string err))))))))
-
-(defun magnus-coord--check-context-one (instance)
-  "Check context utilization for INSTANCE and warn if needed."
-  (let ((id (magnus-instance-id instance)))
-    (unless (gethash id magnus-coord--context-warned)
-      (when-let ((usage (magnus-coord--read-context-usage instance)))
-        (let ((ratio (/ (float usage) magnus-coord-context-max-tokens)))
-          (when (>= ratio magnus-coord-context-warn-threshold)
-            (puthash id t magnus-coord--context-warned)
-            (let* ((name (magnus-instance-name instance))
-                   (pct (round (* ratio 100)))
-                   (memory-rel (format ".claude/agents/%s/memory.md" name)))
-              (magnus-process--ensure-agent-dir instance)
-              (magnus-coord-nudge-agent
-               instance
-               (format "Heads up: you're at %d%% context. Compaction is coming — write everything important to your memory file at %s NOW, while you still have full context. Key decisions, unfinished work, what you've learned, relationships with other agents. After compaction you'll lose detail."
-                       pct memory-rel)
-               "Magnus"))))))))
-
-(defun magnus-coord--read-context-usage (instance)
-  "Read the latest context token count from INSTANCE's session trace.
-Returns total input tokens or nil if unavailable.  Only reads the
-last 32KB of the file for efficiency."
-  (when-let ((session-id (magnus-instance-session-id instance))
-             (jsonl (magnus-process--session-jsonl-path
-                     (magnus-instance-directory instance) session-id)))
-    (let* ((attrs (file-attributes jsonl))
-           (size (file-attribute-size attrs))
-           (start (max 0 (- size 32768))))
-      (with-temp-buffer
-        (insert-file-contents jsonl nil start size)
-        (magnus-coord--parse-last-usage)))))
-
-(defun magnus-coord--parse-last-usage ()
-  "Parse the last usage entry from the current buffer.
-Looks for cache_read_input_tokens in the last complete JSON lines
-and sums input_tokens + cache_creation_input_tokens +
-cache_read_input_tokens."
-  (goto-char (point-max))
-  (let ((found nil))
-    (while (and (not found)
-                (re-search-backward "cache_read_input_tokens" nil t))
-      (let ((line-start (line-beginning-position))
-            (line-end (line-end-position)))
-        ;; Extract the three token counts via regex (avoid full JSON parse)
-        (let ((input (magnus-coord--extract-number
-                      "\"input_tokens\":[[:space:]]*\\([0-9]+\\)" line-start line-end))
-              (cache-create (magnus-coord--extract-number
-                             "\"cache_creation_input_tokens\":[[:space:]]*\\([0-9]+\\)" line-start line-end))
-              (cache-read (magnus-coord--extract-number
-                           "\"cache_read_input_tokens\":[[:space:]]*\\([0-9]+\\)" line-start line-end)))
-          (when (and input cache-read)
-            (setq found (+ input (or cache-create 0) cache-read))))))
-    found))
-
-(defun magnus-coord--extract-number (pattern start end)
-  "Extract a number matching PATTERN between START and END."
-  (save-excursion
-    (goto-char start)
-    (when (re-search-forward pattern end t)
-      (string-to-number (match-string 1)))))
+    (remhash name magnus-coord--last-visit)
+    (magnus-coord--maintain-presence-retry)))
 
 ;;; @mention watching
 
@@ -1187,15 +930,7 @@ Safe to call after partial setup and safe to call more than once."
   (magnus-coord-stop-reminders)
   (magnus-coord-stop-all-watchers)
   (magnus-coord-stop-attention-tracking)
-  (remove-hook 'pre-command-hook #'magnus-coord--on-user-return)
-  (when magnus-coord--attention-save-timer
-    (cancel-timer magnus-coord--attention-save-timer)
-    (setq magnus-coord--attention-save-timer nil)
-    (condition-case err
-        (magnus-coord-attention-save)
-      (error
-       (message "Magnus: could not flush attention data: %s"
-                (error-message-string err))))))
+  (remove-hook 'pre-command-hook #'magnus-coord--on-user-return))
 
 (defun magnus-coord--read-content (directory)
   "Read DIRECTORY's coordination file once, or return nil."

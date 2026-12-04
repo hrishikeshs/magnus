@@ -16,6 +16,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
+(require 'magnus-environment)
 (require 'magnus-instances)
 
 (declare-function magnus-process-reconnect "magnus-process")
@@ -58,25 +59,14 @@ deliberately point into a shared directory."
 
 (defun magnus-persistence--atomic-write (file contents)
   "Atomically replace FILE with CONTENTS using private permissions."
-  (let* ((file (expand-file-name file))
-         (directory (magnus-persistence--ensure-private-directory file))
-         temporary)
+  (let ((file (expand-file-name file)))
+    (magnus-persistence--ensure-private-directory file)
     (when (file-symlink-p file)
       (error "Refusing to overwrite symlinked Magnus state file: %s" file))
     (when (file-directory-p file)
       (error "Magnus state path is a directory: %s" file))
-    (setq temporary
-          (make-temp-file (expand-file-name ".magnus-state-tmp-" directory)))
-    (unwind-protect
-        (progn
-          (let ((coding-system-for-write 'utf-8-unix))
-            (write-region contents nil temporary nil 'quiet))
-          (set-file-modes temporary #o600)
-          (rename-file temporary file t)
-          (setq temporary nil)
-          (set-file-modes file #o600))
-      (when (and temporary (file-exists-p temporary))
-        (delete-file temporary)))))
+    (magnus-environment-atomic-write
+     file contents ".magnus-state-tmp-" 'utf-8-unix #o600)))
 
 (defun magnus-persistence-save ()
   "Save current instance state to disk."
