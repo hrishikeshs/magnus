@@ -476,7 +476,7 @@ ARGUMENTS are passed to `magnus-review--create'."
          (equal
           (substring-no-properties (magnus-status--context-hint nil))
           (concat "Magnus — n/p navigate · c create Claude · "
-                  "X create Codex · ? all actions")))))))
+                  "X create Codex · G create Antigravity · ? all actions")))))))
 
 (ert-deftest magnus-status-folded-sections-omit-and-refresh-their-bodies ()
   (let* ((review

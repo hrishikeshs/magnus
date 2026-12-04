@@ -27,6 +27,7 @@
 (defvar magnus-review-directory-root)
 (defvar magnus-claude-executable)
 (defvar magnus-codex-executable)
+(defvar magnus-agy-executable)
 
 (cl-defstruct (magnus-doctor-check
                (:constructor magnus-doctor-check--create))
@@ -235,14 +236,20 @@ its parent is the location Magnus needs to create or replace a file in."
            'codex
            (and (boundp 'magnus-codex-executable) magnus-codex-executable)
            "Codex"))
+         (agy
+          (magnus-doctor--executable-check
+           'agy
+           (and (boundp 'magnus-agy-executable) magnus-agy-executable)
+           "Antigravity"))
          (provider
           (if (or (eq (magnus-doctor-check-severity claude) 'ok)
-                  (eq (magnus-doctor-check-severity codex) 'ok))
+                  (eq (magnus-doctor-check-severity codex) 'ok)
+                  (eq (magnus-doctor-check-severity agy) 'ok))
               (magnus-doctor--check
                'provider 'ok "At least one agent provider is available")
             (magnus-doctor--check
              'provider 'error "No agent provider is available"
-             "Install or configure Claude Code, Codex, or both."))))
+             "Install or configure Claude Code, Codex, Antigravity, or another provider."))))
     (append
      (list
       (if (version<= "28.1" emacs-version)
@@ -254,7 +261,7 @@ its parent is the location Magnus needs to create or replace a file in."
       (magnus-doctor--library-check "vterm" "vterm")
       (magnus-doctor--library-check "transient" "transient")
       (magnus-doctor--library-check "magit-section" "magit-section")
-      claude codex provider
+      claude codex agy provider
       (magnus-doctor--executable-check
        'git "git" "Git"
        "Install Git to inspect immutable review scopes and project history."

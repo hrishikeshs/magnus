@@ -378,6 +378,12 @@ When INITIAL-MESSAGE is non-nil, include it in the native TUI's first turn."
   (interactive)
   (magnus-process-create directory name 'codex initial-message))
 
+(defun magnus-process-create-agy (&optional directory name initial-message)
+  "Create an opt-in Antigravity instance in DIRECTORY with NAME.
+When INITIAL-MESSAGE is non-nil, include it in the native TUI's first turn."
+  (interactive)
+  (magnus-process-create directory name 'agy initial-message))
+
 (defun magnus-process--get-directory ()
   "Get directory for new instance, prompting user."
   (let ((default (or magnus-default-directory
