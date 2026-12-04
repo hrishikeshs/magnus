@@ -31,6 +31,8 @@
 (declare-function magnus-review-actions "magnus-transient")
 (autoload 'magnus-transient-create-codex "magnus-transient"
   "Create a Codex agent in the selected status row's project." t)
+(autoload 'magnus-transient-create-agy "magnus-transient"
+  "Create an Antigravity agent in the selected status row's project." t)
 (declare-function magnus-review-ui-open "magnus-review-ui")
 (declare-function magnus-review-controller-candidate-round
                   "magnus-review-controller" (review))
@@ -289,6 +291,7 @@ truthful.  CALLBACK is accepted for ElDoc's documentation-function protocol."
                 "\\[magnus-status-previous] navigate · "
                 "\\[magnus-status-create] create Claude · "
                 "\\[magnus-transient-create-codex] create Codex · "
+                "\\[magnus-transient-create-agy] create Antigravity · "
                 "\\[magnus-dispatch] all actions")))))
       (substitute-command-keys hint))))
 
@@ -335,6 +338,7 @@ user to its actions instead."
     (define-key map (kbd "<tab>") #'magnus-status-toggle-section)
     (define-key map (kbd "c") #'magnus-status-create)
     (define-key map (kbd "X") #'magnus-transient-create-codex)
+    (define-key map (kbd "G") #'magnus-transient-create-agy)
     (define-key map (kbd "k") #'magnus-status-archive)
     (define-key map (kbd "K") #'magnus-status-forget-archived)
     (define-key map (kbd "R") #'magnus-status-resurrect-purged)
