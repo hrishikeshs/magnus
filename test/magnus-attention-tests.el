@@ -61,5 +61,47 @@
       (should-not magnus-attention--monitoring-active)
       (should-not magnus-attention--timer))))
 
+(ert-deftest magnus-attention-non-claude-skips-auto-approve-and-cc-footer ()
+  "Antigravity and Codex never receive CC `y' auto-approvals or Esc-footer hits."
+  (dolist (provider '(agy codex))
+    (let* ((buffer (generate-new-buffer (format " *magnus-attn-%s*" provider)))
+           (instance
+            (magnus-instance--create
+             :id (format "id-%s" provider)
+             :name (format "agent-%s" provider)
+             :provider provider
+             :buffer buffer
+             :status 'running))
+           submitted)
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (insert "Working on accept-edits...\nEsc to cancel\n"))
+            (cl-letf (((symbol-function 'magnus-terminal-try-submit)
+                       (lambda (&rest args) (setq submitted args) 'submitted)))
+              (should-not (magnus-attention--needs-input-p instance))
+              (should-not (magnus-attention--try-auto-approve instance))
+              ;; Even with an explicit [y/n] prompt, non-Claude never auto-sends "y".
+              (with-current-buffer buffer
+                (erase-buffer)
+                (insert "Allow Read? [y/n]\n"))
+              (should (magnus-attention--needs-input-p instance))
+              (should-not (magnus-attention--try-auto-approve instance))
+              (should-not submitted)))
+        (kill-buffer buffer)))))
+
+(ert-deftest magnus-attention-auto-approve-matches-case-and-word-boundaries ()
+  "Auto-approve patterns match tool tokens, not substrings of prose."
+  (let ((magnus-attention-auto-approve-patterns
+         '("Read" "Edit" "Bash(git " "Bash(make")))
+    (should (magnus-attention--matches-auto-approve-p "Allow Read(foo.el)?"))
+    (should (magnus-attention--matches-auto-approve-p "Allow Edit? [y/n]"))
+    (should (magnus-attention--matches-auto-approve-p "Bash(git status)"))
+    (should (magnus-attention--matches-auto-approve-p "Bash(make test)"))
+    (should-not (magnus-attention--matches-auto-approve-p "accept-edits"))
+    (should-not (magnus-attention--matches-auto-approve-p "already reading"))
+    (should-not (magnus-attention--matches-auto-approve-p "ReadFile"))
+    (should-not (magnus-attention--matches-auto-approve-p "credit"))))
+
 (provide 'magnus-attention-tests)
 ;;; magnus-attention-tests.el ends here

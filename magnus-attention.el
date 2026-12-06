@@ -251,26 +251,39 @@ Also releases queued instances whose prompts have been handled."
     (dolist (instance to-release)
       (magnus-attention-release instance))))
 
+(defconst magnus-attention--claude-only-patterns
+  '("Esc to cancel" "Do you want to proceed")
+  "Claude Code dialog patterns that false-positive on other TUI providers.")
+
+(defun magnus-attention--claude-instance-p (instance)
+  "Return non-nil when INSTANCE uses the Claude Code provider."
+  (eq (or (magnus-instance-provider instance) 'claude) 'claude))
+
+(defun magnus-attention--patterns-for-instance (instance)
+  "Return the attention prompt regexps applicable to INSTANCE."
+  (if (or (null instance) (magnus-attention--claude-instance-p instance))
+      magnus-attention-patterns
+    (cl-remove-if (lambda (pattern)
+                    (member pattern magnus-attention--claude-only-patterns))
+                  magnus-attention-patterns)))
+
 (defun magnus-attention--needs-input-p (instance)
   "Check if INSTANCE appears to need user input."
   (condition-case err
       (let ((buffer (magnus-instance-buffer instance)))
         (when (and buffer (buffer-live-p buffer))
           (with-current-buffer buffer
-            (magnus-attention--buffer-has-prompt-p))))
+            (magnus-attention--buffer-has-prompt-p instance))))
     (error
      (message "Magnus: needs-input-p error for %s: %s"
               (magnus-instance-name instance)
               (error-message-string err))
      nil)))
 
-(defun magnus-attention--buffer-has-prompt-p ()
-  "Check if current buffer has a prompt in the last few lines."
-  (let ((tail (magnus-attention--tail-text)))
-    (when tail
-      (cl-some (lambda (pattern)
-                 (string-match-p pattern tail))
-               magnus-attention-patterns))))
+(defun magnus-attention--buffer-has-prompt-p (&optional instance)
+  "Check if current buffer has a prompt for INSTANCE in the last few lines."
+  (when-let ((tail (magnus-attention--tail-text)))
+    (magnus-attention--is-prompt-line-p tail instance)))
 
 (defun magnus-attention--tail-text ()
   "Return the last `magnus-attention-scan-lines' lines as a single string."
@@ -287,16 +300,17 @@ Also releases queued instances whose prompts have been handled."
 
 (defun magnus-attention--try-auto-approve (instance)
   "Try to auto-approve INSTANCE's permission prompt.
-Only fires when the tail text looks like a genuine permission prompt
-AND contains an allowlisted tool/command pattern.
+Only fires for Claude Code instances when the tail text looks like a
+genuine permission prompt AND contains an allowlisted tool/command pattern.
 Sends `y' which maps to confirm:yes in all CC prompt formats."
-  (when magnus-attention-auto-approve-patterns
+  (when (and magnus-attention-auto-approve-patterns
+             (magnus-attention--claude-instance-p instance))
     (when-let ((buffer (magnus-instance-buffer instance)))
       (when (buffer-live-p buffer)
         (let ((tail (with-current-buffer buffer
                       (magnus-attention--tail-text))))
           (when (and tail
-                     (magnus-attention--is-prompt-line-p tail)
+                     (magnus-attention--is-prompt-line-p tail instance)
                      (magnus-attention--matches-auto-approve-p tail))
             ;; Auto-approval is intentionally ephemeral: if another writer or
             ;; the user owns the composer, fall back to the attention queue
@@ -311,17 +325,25 @@ Sends `y' which maps to confirm:yes in all CC prompt formats."
                    '(submitted queued))
               t)))))))
 
-(defun magnus-attention--is-prompt-line-p (line)
-  "Return non-nil if LINE looks like an actual yes/no permission prompt."
+(defun magnus-attention--is-prompt-line-p (line &optional instance)
+  "Return non-nil if LINE looks like a permission prompt for INSTANCE."
   (cl-some (lambda (pattern)
              (string-match-p pattern line))
-           magnus-attention-patterns))
+           (magnus-attention--patterns-for-instance instance)))
 
 (defun magnus-attention--matches-auto-approve-p (prompt-text)
-  "Return non-nil if PROMPT-TEXT matches an auto-approve pattern."
-  (cl-some (lambda (pattern)
-             (string-match-p (regexp-quote pattern) prompt-text))
-           magnus-attention-auto-approve-patterns))
+  "Return non-nil if PROMPT-TEXT matches an auto-approve pattern.
+Matching is case-sensitive and word-bounded so ordinary prose like
+\"accept-edits\" or \"already\" never triggers auto-approval."
+  (let ((case-fold-search nil))
+    (cl-some
+     (lambda (pattern)
+       (let ((rx (concat "\\<" (regexp-quote pattern)
+                         (if (string-match-p "[[:alnum:]]\\'" pattern)
+                             "\\>"
+                           ""))))
+         (string-match-p rx prompt-text)))
+     magnus-attention-auto-approve-patterns)))
 
 ;;; Notifications
 
