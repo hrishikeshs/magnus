@@ -482,5 +482,54 @@
       (when (process-live-p process) (delete-process process))
       (kill-buffer buffer))))
 
+(ert-deftest magnus-terminal-try-submit-bypasses-focus-parked-queue ()
+  "An automated entry parked only on focus must not block phone messages."
+  (let* ((buffer (generate-new-buffer " *magnus-terminal-focus-hol*"))
+         (process
+          (make-pipe-process :name "magnus-terminal-focus-hol"
+                             :buffer buffer :noquery t))
+         (instance
+          (magnus-instance--create
+           :id "focus-hol" :name "focus-hol" :buffer buffer :status 'running))
+         (magnus-terminal--delivery-processes
+          (make-hash-table :test #'eq))
+         (selected t)
+         events)
+    (unwind-protect
+        (cl-letf (((symbol-function 'magnus-terminal--selected-buffer-p)
+                   (lambda (_buffer) selected))
+                  ((symbol-function 'vterm-send-string)
+                   (lambda (text &optional paste-p)
+                     (push (list 'string text paste-p) events)))
+                  ((symbol-function 'vterm-send-return)
+                   (lambda () (push 'return events)))
+                  ((symbol-function 'run-with-timer)
+                   (lambda (&rest _) 'retry-timer)))
+          ;; Automated Magnus message parks because buffer is focused.
+          (should (eq 'queued
+                      (magnus-terminal-submit
+                       instance "coord check" nil :scope 'coord)))
+          ;; Explicit phone message bypasses the focus-parked entry cleanly.
+          (should (eq 'submitted
+                      (magnus-terminal-try-submit
+                       instance "phone hi" :allow-focused t)))
+          (should (equal (nreverse (copy-sequence events))
+                         '((string "phone hi" t) return)))
+          ;; The parked Magnus entry remains intact until focus leaves.
+          (should (equal (mapcar (lambda (e) (plist-get e :text))
+                                 (process-get process
+                                              'magnus-terminal-delivery-queue))
+                         '("coord check")))
+          ;; A mid-paste entry still blocks even with :allow-focused t.
+          (setf (plist-get (car (process-get process
+                                             'magnus-terminal-delivery-queue))
+                           :phase)
+                'pasted)
+          (should-not (magnus-terminal-try-submit
+                       instance "blocked during paste" :allow-focused t)))
+      (magnus-terminal-release-process process)
+      (when (process-live-p process) (delete-process process))
+      (kill-buffer buffer))))
+
 (provide 'magnus-terminal-tests)
 ;;; magnus-terminal-tests.el ends here

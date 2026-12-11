@@ -139,6 +139,20 @@ Map `keyboard-quit' to send ESC because Emacs intercepts the real key."
        (null (process-get process 'magnus-terminal-delivery-queue))
        (not (process-get process 'magnus-terminal-delivery-busy))))
 
+(defun magnus-terminal--composer-available-p (process buffer allow-focused)
+  "Return non-nil when PROCESS can accept an immediate submission.
+Without ALLOW-FOCUSED, require a completely idle queue.  With ALLOW-FOCUSED,
+an un-pasted queue entry parked solely because BUFFER is selected must not
+head-of-line block explicit user input, while a busy settle window or an
+already-pasted entry still blocks submission."
+  (and (processp process)
+       (not (process-get process 'magnus-terminal-delivery-busy))
+       (let ((queue (process-get process 'magnus-terminal-delivery-queue)))
+         (or (null queue)
+             (and allow-focused
+                  (magnus-terminal--selected-buffer-p buffer)
+                  (not (eq (plist-get (car queue) :phase) 'pasted)))))))
+
 (defun magnus-terminal--selected-buffer-p (buffer)
   "Return non-nil when BUFFER is in the selected window."
   (eq buffer (window-buffer (selected-window))))
@@ -269,7 +283,8 @@ text and Return across separate calls themselves."
         (when (and process
                    (process-live-p process)
                    (magnus-terminal--delivery-owner-p entry process)
-                   (magnus-terminal-delivery-idle-p process)
+                   (magnus-terminal--composer-available-p
+                    process buffer allow-focused)
                    (or (null ready-p) (funcall ready-p process))
                    (or allow-focused
                        (not (magnus-terminal--selected-buffer-p buffer))))
