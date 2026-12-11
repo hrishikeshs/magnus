@@ -152,15 +152,21 @@ When MARKER is non-nil, capture its new session against FILES-BEFORE."
               (directory-file-name (expand-file-name second)))))))
 
 (defun magnus-codex--rollout-session-id (file)
-  "Return the stable session ID from FILE's first metadata record."
+  "Return the stable top-level session ID from FILE's first metadata record.
+Subagent rollouts inherit their parent's `session_id'.  They must not compete
+with the parent's own rollout when selecting the trace for an instance."
   (condition-case nil
       (with-temp-buffer
         (insert-file-contents file nil 0 magnus-codex--metadata-scan-limit)
         (goto-char (point-min))
         (let* ((metadata (magnus-provider-tui-read-json-line))
                (payload (and (equal (alist-get 'type metadata) "session_meta")
-                             (alist-get 'payload metadata))))
-          (alist-get 'session_id payload)))
+                             (alist-get 'payload metadata)))
+               (source (and payload (alist-get 'source payload))))
+          (unless (or (alist-get 'parent_thread_id payload)
+                      (equal (alist-get 'thread_source payload) "subagent")
+                      (and (listp source) (alist-get 'subagent source)))
+            (alist-get 'session_id payload))))
     (error
      ;; A newly created continuation may not have a complete first line yet.
      nil)))

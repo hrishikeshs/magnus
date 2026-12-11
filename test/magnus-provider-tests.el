@@ -363,6 +363,37 @@ DATE defaults to the original deterministic test fixture date."
             (should-not (string-match-p "root turn" (buffer-string)))))
       (delete-directory home t))))
 
+(ert-deftest magnus-codex-trace-ignores-newer-subagent-rollout ()
+  ;; Codex gives a subagent's first session_meta record the parent thread's
+  ;; stable session_id.  Selecting by that field alone binds Magnus (and the
+  ;; Bridge reply forwarder) to the newest child rollout instead of the named
+  ;; top-level agent.
+  (let* ((home (make-temp-file "magnus-codex-subagent-trace-" t))
+         (sessions-root (expand-file-name "sessions" home))
+         (process-environment (copy-sequence process-environment))
+         (magnus-codex--trace-file-cache (make-hash-table :test #'equal))
+         (instance (magnus-instances-create "/tmp/project" "parent-codex"
+                                            'codex))
+         (session-id "019f-parent-thread")
+         parent-file child-file)
+    (unwind-protect
+        (progn
+          (setenv "CODEX_HOME" home)
+          (setq parent-file
+                (magnus-test--write-codex-rollout
+                 sessions-root session-id "/tmp/project" "parent turn"
+                 nil nil nil "2026/07/11"))
+          (setq child-file
+                (magnus-test--write-codex-rollout
+                 sessions-root "01a-child-thread" "/tmp/project"
+                 "inherited parent prompt" session-id nil session-id
+                 "2026/12/11"))
+          (set-file-times child-file
+                          (time-add (current-time) (seconds-to-time 5)))
+          (magnus-instances-update instance :session-id session-id)
+          (should (equal (magnus-codex-trace-file instance) parent-file)))
+      (delete-directory home t))))
+
 (ert-deftest magnus-codex-trace-normalizes-only-visible-events ()
   (let* ((instance (magnus-instances-create "/tmp" "trace-codex" 'codex))
          (user
