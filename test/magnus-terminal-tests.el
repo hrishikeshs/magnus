@@ -451,5 +451,36 @@
       (when (process-live-p process) (delete-process process))
       (kill-buffer buffer))))
 
+(ert-deftest magnus-terminal-try-submit-allows-explicit-focused-delivery ()
+  "Explicit external input can submit while the terminal has focus."
+  (let* ((buffer (generate-new-buffer " *magnus-terminal-focused*"))
+         (process
+          (make-pipe-process :name "magnus-terminal-focused"
+                             :buffer buffer :noquery t))
+         (instance
+          (magnus-instance--create
+           :id "focused" :name "focused" :buffer buffer :status 'running))
+         (magnus-terminal--delivery-processes
+          (make-hash-table :test #'eq))
+         events)
+    (unwind-protect
+        (cl-letf (((symbol-function 'magnus-terminal--selected-buffer-p)
+                   (lambda (_buffer) t))
+                  ((symbol-function 'vterm-send-string)
+                   (lambda (text &optional paste-p)
+                     (push (list 'string text paste-p) events)))
+                  ((symbol-function 'vterm-send-return)
+                   (lambda () (push 'return events))))
+          (should
+           (eq 'submitted
+               (magnus-terminal-try-submit
+                instance "phone message" :allow-focused t)))
+          (should (equal (nreverse events)
+                         '((string "phone message" t) return)))
+          (should (magnus-terminal-delivery-idle-p process)))
+      (magnus-terminal-release-process process)
+      (when (process-live-p process) (delete-process process))
+      (kill-buffer buffer))))
+
 (provide 'magnus-terminal-tests)
 ;;; magnus-terminal-tests.el ends here

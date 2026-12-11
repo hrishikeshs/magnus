@@ -238,7 +238,7 @@ merely because submission failed between those two vterm operations."
            'queued)))))))
 
 (cl-defun magnus-terminal-try-submit
-  (instance text &key ready-p settle-delay accepted idle)
+  (instance text &key ready-p settle-delay accepted idle allow-focused)
   "Attempt to submit TEXT to INSTANCE without pre-queueing it.
 Return `submitted' only after bracketed paste and Return both reach vterm;
 return `queued' when paste succeeded but Magnus must retry Return, and return
@@ -246,6 +246,10 @@ nil only before Magnus or vterm accepted TEXT.  READY-P is an optional process
 predicate.  SETTLE-DELAY reserves the composer after submission, ACCEPTED
 runs only after Return succeeds, and IDLE runs with the process once the
 settle period and any older queued work have drained.
+
+When ALLOW-FOCUSED is non-nil, accept input even when INSTANCE's terminal is
+the selected buffer.  External transports may use this for explicit user
+messages; Magnus's own automation retains the default focus guard.
 
 This is the public boundary for replay-capable external terminal transports.
 They may retry from their own durable mailbox only when this function returns
@@ -267,7 +271,8 @@ text and Return across separate calls themselves."
                    (magnus-terminal--delivery-owner-p entry process)
                    (magnus-terminal-delivery-idle-p process)
                    (or (null ready-p) (funcall ready-p process))
-                   (not (magnus-terminal--selected-buffer-p buffer)))
+                   (or allow-focused
+                       (not (magnus-terminal--selected-buffer-p buffer))))
           (process-put process 'magnus-terminal-delivery-busy t)
           (progn
             ;; Keep the whole composer transaction inside one Emacs event.
