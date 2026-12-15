@@ -16,8 +16,10 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'subr-x)
 (require 'magnus-instances)
 (require 'magnus-background)
+(require 'magnus-trace)
 
 (declare-function magnus-process-running-p "magnus-process")
 
@@ -83,6 +85,11 @@ When nil, falls back to `magnus-headless-model' or the provider default."
   "Face for stuck agents (repeated stale checks)."
   :group 'magnus)
 
+(defface magnus-health-poisoned
+  '((t :inherit error :weight bold))
+  "Face for agents wedged by a sticky provider error (use `magnus-rewind')."
+  :group 'magnus)
+
 (defface magnus-health-dead
   '((t :inherit shadow :strike-through t))
   "Face for dead agents (process exited)."
@@ -112,6 +119,51 @@ Values are plists: (:hash STRING :last-change-time FLOAT
                  (remhash id magnus-health--state)))
              magnus-health--state)))
 
+(defun magnus-health--probe-sticky-error (instance &optional prev-state)
+  "Return cached or freshly scanned trace sticky-error plist for INSTANCE.
+Reuses PREV-STATE when the resolved trace file path, modification time, and
+byte size are unchanged so periodic health checks perform zero redundant JSONL
+scans."
+  (let* ((raw-file
+          (condition-case err
+              (magnus-trace-resolve-file instance)
+            (error
+             (message "Magnus: health trace lookup failed for %s: %s"
+                      (magnus-instance-name instance)
+                      (error-message-string err))
+             nil)))
+         (file (and (stringp raw-file)
+                    (not (string-empty-p raw-file))
+                    (not (file-remote-p raw-file))
+                    (let ((expanded (expand-file-name raw-file)))
+                      (and (not (file-symlink-p expanded))
+                           (file-regular-p expanded)
+                           (file-readable-p expanded)
+                           expanded)))))
+    (if (null file)
+        (list :trace-file nil
+              :trace-mtime nil
+              :trace-size nil
+              :sticky-error nil)
+      (let* ((attrs (file-attributes file))
+             (mtime (file-attribute-modification-time attrs))
+             (size (file-attribute-size attrs)))
+        (if (and prev-state
+                 (plist-member prev-state :trace-file)
+                 (equal file (plist-get prev-state :trace-file))
+                 (equal mtime (plist-get prev-state :trace-mtime))
+                 (equal size (plist-get prev-state :trace-size)))
+            (list :trace-file file
+                  :trace-mtime mtime
+                  :trace-size size
+                  :sticky-error (plist-get prev-state :sticky-error))
+          (let* ((turns (magnus-trace-scan-turns instance file))
+                 (sticky (magnus-trace-sticky-error-p turns)))
+            (list :trace-file file
+                  :trace-mtime mtime
+                  :trace-size size
+                  :sticky-error sticky)))))))
+
 (defun magnus-health--check-instance (instance)
   "Check and update health for INSTANCE."
   (let* ((id (magnus-instance-id instance))
@@ -121,47 +173,61 @@ Values are plists: (:hash STRING :last-change-time FLOAT
          (prev-time (or (plist-get prev :last-change-time) (float-time)))
          (prev-stuck (or (plist-get prev :stuck-count) 0))
          (prev-health (plist-get prev :health))
-         (now (float-time)))
+         (now (float-time))
+         (probe (magnus-health--probe-sticky-error instance prev))
+         (sticky (plist-get probe :sticky-error)))
     (cond
      ;; No buffer or dead buffer
      ((or (null buffer) (not (buffer-live-p buffer)))
-      (puthash id (list :hash nil :last-change-time now
-                        :stuck-count 0 :health 'dead)
+      (puthash id (append (list :hash nil :last-change-time now
+                                :stuck-count 0 :health 'dead
+                                :session-id (magnus-instance-session-id instance))
+                          probe)
                magnus-health--state)
       (when (eq (magnus-instance-status instance) 'running)
         (magnus-instances-update instance :status 'stopped)))
      ;; Process not live
      ((not (magnus-process-running-p instance))
-      (puthash id (list :hash nil :last-change-time now
-                        :stuck-count 0 :health 'dead)
+      (puthash id (append (list :hash nil :last-change-time now
+                                :stuck-count 0 :health 'dead
+                                :session-id (magnus-instance-session-id instance))
+                          probe)
                magnus-health--state))
-     ;; Process is live — check buffer content
+     ;; Process is live — check buffer content and trace sticky-error state
      (t
-      (let ((new-hash (magnus-health--compute-hash buffer)))
-        (if (and prev-hash (string= new-hash prev-hash))
-            ;; Content unchanged
-            (let* ((stale-secs (- now prev-time))
-                   (is-stale (>= stale-secs magnus-health-stale-threshold))
-                   (new-stuck (if is-stale (1+ prev-stuck) prev-stuck))
-                   (health (cond
-                            ((>= new-stuck magnus-health-stuck-threshold) 'stuck)
-                            (is-stale 'stale)
-                            (t 'ok))))
-              (puthash id (list :hash new-hash
-                                :last-change-time prev-time
-                                :stuck-count new-stuck
-                                :health health)
-                       magnus-health--state)
-              (when (and (not (eq prev-health health))
-                         (memq health '(stale stuck)))
-                (message "Magnus: agent '%s' is %s"
-                         (magnus-instance-name instance) health)))
-          ;; Content changed
-          (puthash id (list :hash new-hash
-                            :last-change-time now
-                            :stuck-count 0
-                            :health 'ok)
-                   magnus-health--state)))))))
+      (let* ((new-hash (magnus-health--compute-hash buffer))
+             (unchanged (and prev-hash (string= new-hash prev-hash)))
+             (change-time (if unchanged prev-time now))
+             (stale-secs (- now change-time))
+             (is-stale (and unchanged
+                            (>= stale-secs magnus-health-stale-threshold)))
+             (new-stuck (if unchanged
+                            (if is-stale (1+ prev-stuck) prev-stuck)
+                          0))
+             (health (cond
+                      (sticky 'poisoned)
+                      ((>= new-stuck magnus-health-stuck-threshold) 'stuck)
+                      (is-stale 'stale)
+                      (t 'ok))))
+        (puthash id (append (list :hash new-hash
+                                  :last-change-time change-time
+                                  :stuck-count new-stuck
+                                  :health health
+                                  :session-id (magnus-instance-session-id instance))
+                            probe)
+                 magnus-health--state)
+        (cond
+         ((and (eq health 'poisoned)
+               (not (eq prev-health 'poisoned)))
+          (message
+           "Magnus: agent '%s' hit sticky provider error (%s) — use W or M-x magnus-rewind"
+           (magnus-instance-name instance)
+           (or (plist-get sticky :error-code)
+               (symbol-name (or (plist-get sticky :error-kind) 'error)))))
+         ((and (not (eq prev-health health))
+               (memq health '(stale stuck)))
+          (message "Magnus: agent '%s' is %s"
+                   (magnus-instance-name instance) health))))))))
 
 (defun magnus-health--compute-hash (buffer)
   "Compute MD5 hash of last N chars of BUFFER."
@@ -176,9 +242,41 @@ Values are plists: (:hash STRING :last-change-time FLOAT
 
 (defun magnus-health-get (instance)
   "Get the health status symbol for INSTANCE.
-Returns one of: ok, stale, stuck, dead, or nil if unknown."
-  (let ((state (gethash (magnus-instance-id instance) magnus-health--state)))
-    (plist-get state :health)))
+Returns one of: ok, stale, stuck, poisoned, dead, or nil if unknown."
+  (let* ((state (gethash (magnus-instance-id instance) magnus-health--state))
+         (health (plist-get state :health)))
+    (if (and (eq health 'poisoned)
+             (plist-member state :session-id)
+             (not (equal (plist-get state :session-id)
+                         (magnus-instance-session-id instance))))
+        (if (eq (magnus-instance-status instance) 'running) 'ok nil)
+      health)))
+
+(defun magnus-health-sticky-error (instance)
+  "Return the sticky provider error plist for INSTANCE, or nil when healthy.
+Reuses `magnus-health--state' trace metadata when INSTANCE's trace file
+modification time and byte size have not changed."
+  (let* ((id (magnus-instance-id instance))
+         (prev (gethash id magnus-health--state))
+         (probe (magnus-health--probe-sticky-error instance prev))
+         (sticky (plist-get probe :sticky-error))
+         (prev-health (plist-get prev :health))
+         (next-health
+          (cond
+           ((memq prev-health '(ok stale stuck poisoned))
+            (if sticky
+                'poisoned
+              (if (eq prev-health 'poisoned) 'ok prev-health)))
+           (t prev-health))))
+    (puthash id
+             (append (list :hash (plist-get prev :hash)
+                           :last-change-time (plist-get prev :last-change-time)
+                           :stuck-count (or (plist-get prev :stuck-count) 0)
+                           :health next-health
+                           :session-id (magnus-instance-session-id instance))
+                     probe)
+             magnus-health--state)
+    sticky))
 
 (defun magnus-health-forget-instance (instance)
   "Forget transient health state owned by INSTANCE."
@@ -191,6 +289,19 @@ Returns one of: ok, stale, stuck, dead, or nil if unknown."
       ('ok (propertize "+" 'face 'magnus-health-ok))
       ('stale (propertize "~" 'face 'magnus-health-stale))
       ('stuck (propertize "!" 'face 'magnus-health-stuck))
+      ('poisoned
+       (let* ((state (gethash (magnus-instance-id instance)
+                              magnus-health--state))
+              (sticky (plist-get state :sticky-error))
+              (detail (or (plist-get sticky :error-code)
+                          (plist-get sticky :error-message)
+                          "sticky provider error")))
+         (propertize "X"
+                     'face 'magnus-health-poisoned
+                     'help-echo
+                     (format
+                      "Sticky provider error (%s) — press W or M-x magnus-rewind"
+                      detail))))
       ('dead (propertize "x" 'face 'magnus-health-dead))
       (_ " "))))
 

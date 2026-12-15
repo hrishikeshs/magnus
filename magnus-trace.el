@@ -16,6 +16,10 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'json)
+(require 'seq)
+(require 'subr-x)
+(require 'magnus-environment)
 (require 'magnus-instances)
 (require 'magnus-provider)
 
@@ -1020,6 +1024,989 @@ when magnus shuts down."
   (when magnus-trace--timer
     (cancel-timer magnus-trace--timer)
     (setq magnus-trace--timer nil)))
+
+;;; Turn boundary scanning, sticky error classification, and sanitized excerpts
+
+(defconst magnus-trace-excerpt-default-max-bytes 24576
+  "Default UTF-8 byte budget for `magnus-trace-write-sanitized-excerpt'.")
+
+(defconst magnus-trace--assistant-preview-max-chars 280
+  "Maximum character length of `:assistant-preview' on scanned turn plists.")
+
+(defconst magnus-trace--sticky-error-regexp
+  (concat
+   "\\(?:"
+   "cyber_policy\\|usage_policy\\|content_policy\\|policy_violation"
+   "\\|policy_block\\|content_filter\\|content_management_policy"
+   "\\|moderation\\|safety_system\\|safety_policy\\|classifier"
+   "\\|\\brefusal\\b\\|\\brefused\\b"
+   "\\|violat\\(?:e\\|es\\|ed\\|ing\\)[^.\n]*policy"
+   "\\|blocked by[^.\n]*policy\\|flagged[^.\n]*policy"
+   "\\|reasoning_extraction\\|invalid_prompt"
+   "\\|context_length_exceeded\\|model_context_window_exceeded"
+   "\\|prompt is too long"
+   "\\|tool_use[^.\n]*without[^.\n]*tool_result"
+   "\\|tool_result[^.\n]*without[^.\n]*tool_use"
+   "\\|unexpected[^.\n]*tool_use_id"
+   "\\)")
+  "Case-insensitive pattern identifying sticky provider or history errors.")
+
+(defconst magnus-trace--aborted-error-regexp
+  "\\b\\(?:turn_aborted\\|abort\\(?:ed\\)?\\|cancel\\(?:l?ed\\)?\\|interrupt\\(?:ed\\)?\\)\\b"
+  "Case-insensitive pattern identifying user-aborted or cancelled turns.")
+
+(defun magnus-trace--scan-records-with-bounds (file start end record-function)
+  "Scan FILE bytes from START to END in bounded chunks with exact byte bounds.
+Call RECORD-FUNCTION with `(RECORD-START RECORD-END DECODED-LINE)' for each
+complete UTF-8 JSONL record, where RECORD-START and RECORD-END are exact file
+byte offsets (RECORD-END includes the terminating newline when present)."
+  (let* ((chunk-size (max 1 magnus-trace-read-chunk-bytes))
+         (record-limit (max 1 magnus-trace-max-record-bytes))
+         (position start)
+         (fragment "")
+         (discarding-p nil)
+         (record-start start))
+    (cl-labels
+        ((append-piece
+          (piece)
+          (unless discarding-p
+            (if (> (+ (string-bytes fragment) (string-bytes piece))
+                   record-limit)
+                (progn
+                  (setq fragment ""
+                        discarding-p t)
+                  (message
+                   "Magnus: discarding a trace record larger than %d bytes"
+                   record-limit))
+              (setq fragment (concat fragment piece)))))
+         (emit-record
+          (record-end)
+          (unless (and (not discarding-p) (string-empty-p fragment))
+            (funcall record-function
+                     record-start
+                     record-end
+                     (unless discarding-p
+                       (decode-coding-string fragment 'utf-8))))
+          (setq fragment ""
+                discarding-p nil)))
+      (while (< position end)
+        (let* ((chunk-end (min end (+ position chunk-size)))
+               (text (magnus-trace--read-range file position chunk-end))
+               (cursor 0))
+          (while (string-match "\n" text cursor)
+            (let ((line-end (match-beginning 0))
+                  (next-line (match-end 0)))
+              (append-piece (substring text cursor line-end))
+              (emit-record (+ position next-line))
+              (setq cursor next-line
+                    record-start (+ position cursor))))
+          (append-piece (substring text cursor))
+          (setq position chunk-end)))
+      (when (and (not discarding-p)
+                 (not (string-empty-p fragment)))
+        (let ((decoded (decode-coding-string fragment 'utf-8)))
+          (when (magnus-trace--complete-json-p decoded)
+            (funcall record-function record-start end decoded)))))))
+
+(defun magnus-trace--parse-turn-json (line)
+  "Parse decoded JSONL LINE into an alist mapping JSON null and false to nil."
+  (when (and (stringp line) (not (string-empty-p (string-trim line))))
+    (condition-case err
+        (let ((parsed (json-parse-string line
+                                         :object-type 'alist
+                                         :array-type 'list
+                                         :null-object nil
+                                         :false-object nil)))
+          (and (listp parsed) parsed))
+      (error
+       (message "Magnus: skipped malformed trace record during turn scan: %s"
+                (error-message-string err))
+       nil))))
+
+(defun magnus-trace--classify-error (code message-text &optional default-kind)
+  "Classify provider error CODE and MESSAGE-TEXT into a turn `:error-kind'.
+Returns one of `sticky-policy', `aborted', or `api-error'."
+  (let* ((case-fold-search t)
+         (combined (string-trim
+                    (concat (if (stringp code) code "")
+                            " "
+                            (if (stringp message-text) message-text "")))))
+    (cond
+     ((and (not (string-empty-p combined))
+           (string-match-p magnus-trace--sticky-error-regexp combined))
+      'sticky-policy)
+     ((or (eq default-kind 'aborted)
+          (and (not (string-empty-p combined))
+               (string-match-p magnus-trace--aborted-error-regexp combined)))
+      'aborted)
+     (t (or default-kind 'api-error)))))
+
+(defun magnus-trace--extract-error-details (err-obj &optional fallback-code fallback-msg)
+  "Extract `(CODE . MESSAGE)' strings from provider ERR-OBJ."
+  (let (code msg)
+    (cond
+     ((stringp err-obj)
+      (setq code (or fallback-code err-obj)
+            msg (or fallback-msg err-obj)))
+     ((listp err-obj)
+      (let ((nested (alist-get 'error err-obj))
+            (info (or (alist-get 'codex_error_info err-obj)
+                      (alist-get 'codexErrorInfo err-obj))))
+        (setq code
+              (or (and (stringp info) info)
+                  (and (listp info)
+                       (or (alist-get 'type info)
+                           (alist-get 'code info)))
+                  (and (stringp (alist-get 'code err-obj))
+                       (alist-get 'code err-obj))
+                  (and (stringp (alist-get 'type err-obj))
+                       (alist-get 'type err-obj))
+                  (and (listp nested)
+                       (or (alist-get 'code nested)
+                           (alist-get 'type nested)))
+                  fallback-code))
+        (setq msg
+              (or (and (stringp (alist-get 'message err-obj))
+                       (alist-get 'message err-obj))
+                  (and (listp nested)
+                       (stringp (alist-get 'message nested))
+                       (alist-get 'message nested))
+                  (and (stringp nested) nested)
+                  fallback-msg
+                  (and (stringp code) code))))))
+    (cons (and (stringp code) (not (string-empty-p (string-trim code)))
+               (string-trim code))
+          (and (stringp msg) (not (string-empty-p (string-trim msg)))
+               (string-trim msg)))))
+
+(defun magnus-trace--format-preview (texts)
+  "Collapse visible response TEXTS into a bounded single-line preview, or nil."
+  (when texts
+    (let* ((joined (string-trim (mapconcat #'string-trim texts "\n\n")))
+           (flat (string-trim
+                  (replace-regexp-in-string "[[:space:]\r\n]+" " " joined))))
+      (unless (string-empty-p flat)
+        (if (<= (length flat) magnus-trace--assistant-preview-max-chars)
+            flat
+          (concat (substring flat 0
+                             (1- magnus-trace--assistant-preview-max-chars))
+                  "…"))))))
+
+(defun magnus-trace--join-response-texts (texts)
+  "Join visible response TEXTS cleanly for sanitized excerpts, or return nil."
+  (when texts
+    (let ((joined (string-trim
+                   (mapconcat #'string-trim
+                              (cl-remove-if
+                               (lambda (s)
+                                 (or (not (stringp s))
+                                     (string-empty-p (string-trim s))))
+                               texts)
+                              "\n\n"))))
+      (unless (string-empty-p joined)
+        joined))))
+
+(defun magnus-trace--make-turn-builder
+    (index start-offset end-offset &optional turn-id user-text timestamp)
+  "Create a mutable turn builder plist for turn INDEX."
+  (list :index index
+        :turn-id turn-id
+        :user-text (or user-text "")
+        :responses nil
+        :timestamp timestamp
+        :start-offset start-offset
+        :end-offset end-offset
+        :status 'in-progress
+        :error-kind nil
+        :error-code nil
+        :error-message nil))
+
+(defun magnus-trace--finalize-turn-plist (builder &optional include-full-text)
+  "Convert mutable turn BUILDER into the public turn contract plist.
+When INCLUDE-FULL-TEXT is non-nil, include `:assistant-text' for internal
+excerpt generation."
+  (let* ((responses (nreverse (plist-get builder :responses)))
+         (base (list :index (plist-get builder :index)
+                     :turn-id (plist-get builder :turn-id)
+                     :user-text (or (plist-get builder :user-text) "")
+                     :assistant-preview (magnus-trace--format-preview responses)
+                     :timestamp (plist-get builder :timestamp)
+                     :start-offset (plist-get builder :start-offset)
+                     :end-offset (plist-get builder :end-offset)
+                     :status (plist-get builder :status)
+                     :error-kind (plist-get builder :error-kind)
+                     :error-code (plist-get builder :error-code)
+                     :error-message (plist-get builder :error-message))))
+    (if include-full-text
+        (append base
+                (list :assistant-text
+                      (magnus-trace--join-response-texts responses)))
+      base)))
+
+(defun magnus-trace--abandon-unfinished-turn (builder)
+  "Mark an unfinished non-trailing turn BUILDER as aborted before a new turn."
+  (when (and builder (eq (plist-get builder :status) 'in-progress))
+    (plist-put builder :status 'failed)
+    (unless (plist-get builder :error-kind)
+      (plist-put builder :error-kind 'aborted)
+      (plist-put builder :error-code "incomplete")
+      (plist-put builder :error-message "Turn did not complete")))
+  builder)
+
+;;; Codex rollout turn scanner
+
+(defun magnus-trace--scan-codex-turns (file &optional include-full-text)
+  "Scan Codex rollout FILE and return chronological turn plists.
+When INCLUDE-FULL-TEXT is non-nil, attach `:assistant-text'."
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (turns nil)
+         (next-index 1)
+         (current nil)
+         (current-settled nil))
+    (cl-labels
+        ((push-current
+          (abandon-if-open)
+          (when current
+            (when abandon-if-open
+              (magnus-trace--abandon-unfinished-turn current))
+            (push (magnus-trace--finalize-turn-plist current include-full-text)
+                  turns)
+            (setq current nil
+                  current-settled nil)))
+         (open-turn
+          (start end &optional turn-id user-text timestamp)
+          (push-current t)
+          (setq current (magnus-trace--make-turn-builder
+                         next-index start end turn-id user-text timestamp)
+                next-index (1+ next-index)
+                current-settled nil)))
+      (magnus-trace--scan-records-with-bounds
+       file 0 size
+       (lambda (rec-start rec-end line)
+         (when-let* ((entry (magnus-trace--parse-turn-json line)))
+           (let ((top-type (alist-get 'type entry))
+                 (timestamp (alist-get 'timestamp entry))
+                 (payload (alist-get 'payload entry)))
+             (cond
+              ((and (equal top-type "event_msg") (listp payload))
+               (let ((ev-type (alist-get 'type payload)))
+                 (pcase ev-type
+                   ("task_started"
+                    (open-turn rec-start rec-end
+                               (alist-get 'turn_id payload)
+                               ""
+                               timestamp))
+                   ("user_message"
+                    (let ((msg (string-trim
+                                (or (alist-get 'message payload) ""))))
+                      (if (or (null current)
+                              current-settled
+                              (not (string-empty-p
+                                    (plist-get current :user-text))))
+                          (open-turn rec-start rec-end
+                                     (alist-get 'turn_id payload)
+                                     msg
+                                     timestamp)
+                        (plist-put current :user-text msg)
+                        (unless (plist-get current :timestamp)
+                          (plist-put current :timestamp timestamp))
+                        (when-let* ((tid (alist-get 'turn_id payload)))
+                          (unless (plist-get current :turn-id)
+                            (plist-put current :turn-id tid)))
+                        (plist-put current :end-offset rec-end))))
+                   ("agent_message"
+                    (when current
+                      (dolist (resp (magnus-trace--response-texts
+                                     (alist-get 'message payload)))
+                        (plist-put current :responses
+                                   (cons resp (plist-get current :responses))))
+                      (unless current-settled
+                        (plist-put current :end-offset rec-end))))
+                   ((or "error" "stream_error")
+                    (when (and current (not current-settled))
+                      (let* ((details (magnus-trace--extract-error-details
+                                       payload ev-type
+                                       (alist-get 'message payload)))
+                             (code (car details))
+                             (msg (cdr details)))
+                        (plist-put current :error-code code)
+                        (plist-put current :error-message msg)
+                        (plist-put current :error-kind
+                                   (magnus-trace--classify-error code msg))
+                        (plist-put current :end-offset rec-end))))
+                   ("turn_aborted"
+                    (unless current
+                      (open-turn rec-start rec-end
+                                 (alist-get 'turn_id payload) "" timestamp))
+                    (when-let* ((tid (alist-get 'turn_id payload)))
+                      (plist-put current :turn-id tid))
+                    (let* ((reason (or (alist-get 'reason payload)
+                                       "turn_aborted"))
+                           (msg (or (alist-get 'message payload)
+                                    (alist-get 'reason payload)
+                                    "Turn aborted"))
+                           (kind (magnus-trace--classify-error
+                                  reason msg 'aborted)))
+                      (plist-put current :status 'failed)
+                      (plist-put current :error-kind kind)
+                      (plist-put current :error-code reason)
+                      (plist-put current :error-message msg)
+                      (plist-put current :end-offset rec-end)
+                      (setq current-settled t)))
+                   ("task_complete"
+                    (unless current
+                      (open-turn rec-start rec-end
+                                 (alist-get 'turn_id payload) "" timestamp))
+                    (when-let* ((tid (alist-get 'turn_id payload)))
+                      (plist-put current :turn-id tid))
+                    (when (and (null (plist-get current :responses))
+                               (stringp (alist-get 'last_agent_message payload)))
+                      (dolist (resp (magnus-trace--response-texts
+                                     (alist-get 'last_agent_message payload)))
+                        (plist-put current :responses
+                                   (cons resp (plist-get current :responses)))))
+                    (let ((err-obj (alist-get 'error payload)))
+                      (if (null err-obj)
+                          (progn
+                            (plist-put current :status 'ok)
+                            (plist-put current :error-kind nil)
+                            (plist-put current :error-code nil)
+                            (plist-put current :error-message nil))
+                        (let* ((details (magnus-trace--extract-error-details
+                                         err-obj
+                                         (plist-get current :error-code)
+                                         (plist-get current :error-message)))
+                               (code (car details))
+                               (msg (or (cdr details) "Codex turn failed")))
+                          (plist-put current :status 'failed)
+                          (plist-put current :error-code code)
+                          (plist-put current :error-message msg)
+                          (plist-put current :error-kind
+                                     (magnus-trace--classify-error code msg)))))
+                    (plist-put current :end-offset rec-end)
+                    (setq current-settled t))
+                   (_
+                    (when (and current (not current-settled))
+                      (plist-put current :end-offset rec-end))))))
+              (t
+               (when (and current (not current-settled))
+                 (plist-put current :end-offset rec-end))))))))
+      (push-current nil))
+    (nreverse turns)))
+
+;;; Claude Code JSONL turn scanner
+
+(defun magnus-trace--claude-interrupt-text-p (text)
+  "Return non-nil when user TEXT is Claude Code's built-in interrupt marker."
+  (and (stringp text)
+       (string-match-p
+        "\\`\\[Request interrupted by user\\(?: for tool use\\)?\\]\\'"
+        (string-trim text))))
+
+(defun magnus-trace--claude-user-prompt-text (entry)
+  "Extract human prompt text from Claude `user' ENTRY, or return nil.
+Returns nil for sidechain records, meta records, and internal `tool_result'
+continuations."
+  (when (and (equal (alist-get 'type entry) "user")
+             (null (alist-get 'isSidechain entry))
+             (null (alist-get 'isMeta entry))
+             (null (alist-get 'toolUseResult entry)))
+    (let* ((message (alist-get 'message entry))
+           (content (and (listp message) (alist-get 'content message))))
+      (cond
+       ((stringp content)
+        (let ((trimmed (string-trim content)))
+          (when (and (not (string-empty-p trimmed))
+                     (not (string-prefix-p "<local-command-" trimmed)))
+            trimmed)))
+       ((listp content)
+        (unless (cl-some (lambda (block)
+                           (and (listp block)
+                                (equal (alist-get 'type block) "tool_result")))
+                         content)
+          (let ((texts nil)
+                (has-media nil))
+            (dolist (block content)
+              (when (listp block)
+                (let ((btype (alist-get 'type block)))
+                  (cond
+                   ((and (equal btype "text")
+                         (stringp (alist-get 'text block)))
+                    (let ((t-str (string-trim (alist-get 'text block))))
+                      (when (and (not (string-empty-p t-str))
+                                 (not (string-prefix-p "<local-command-" t-str)))
+                        (push t-str texts))))
+                   ((member btype '("image" "document"))
+                    (setq has-media t))))))
+            (setq texts (nreverse texts))
+            (cond
+             (texts (mapconcat #'identity texts "\n"))
+             (has-media "[attachment]")))))))))
+
+(defun magnus-trace--claude-assistant-raw-texts (entry)
+  "Extract raw text block strings from Claude `assistant' ENTRY."
+  (let* ((message (alist-get 'message entry))
+         (content (and (listp message) (alist-get 'content message)))
+         (texts nil))
+    (cond
+     ((stringp content)
+      (unless (string-empty-p (string-trim content))
+        (push (string-trim content) texts)))
+     ((listp content)
+      (dolist (block content)
+        (when (and (listp block)
+                   (equal (alist-get 'type block) "text")
+                   (stringp (alist-get 'text block))
+                   (not (string-empty-p (string-trim (alist-get 'text block)))))
+          (push (string-trim (alist-get 'text block)) texts)))))
+    (nreverse texts)))
+
+(defun magnus-trace--claude-assistant-has-tool-use-p (entry)
+  "Return non-nil when Claude `assistant' ENTRY requests a `tool_use'."
+  (let* ((message (alist-get 'message entry))
+         (stop-reason (and (listp message) (alist-get 'stop_reason message)))
+         (content (and (listp message) (alist-get 'content message))))
+    (or (equal stop-reason "tool_use")
+        (and (listp content)
+             (cl-some (lambda (block)
+                        (and (listp block)
+                             (equal (alist-get 'type block) "tool_use")))
+                      content)))))
+
+(defun magnus-trace--scan-claude-turns (file &optional include-full-text)
+  "Scan Claude Code session JSONL FILE and return chronological turn plists.
+`:turn-id' on healthy turns is the final `assistant' record's `uuid' (matching
+Claude's `last-prompt.leafUuid'), and `:end-offset' is the exact UTF-8 byte
+offset after that turn."
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (turns nil)
+         (next-index 1)
+         (current nil))
+    (cl-labels
+        ((push-current
+          (abandon-if-open)
+          (when current
+            (when abandon-if-open
+              (magnus-trace--abandon-unfinished-turn current))
+            (push (magnus-trace--finalize-turn-plist current include-full-text)
+                  turns)
+            (setq current nil))))
+      (magnus-trace--scan-records-with-bounds
+       file 0 size
+       (lambda (rec-start rec-end line)
+         (when-let* ((entry (magnus-trace--parse-turn-json line)))
+           (unless (alist-get 'isSidechain entry)
+             (let ((type (alist-get 'type entry))
+                   (uuid (alist-get 'uuid entry))
+                   (timestamp (alist-get 'timestamp entry)))
+               (cond
+                ;; Human user prompt (or user interrupt marker)
+                ((equal type "user")
+                 (if-let* ((prompt-text
+                            (magnus-trace--claude-user-prompt-text entry)))
+                     (if (and current
+                              (magnus-trace--claude-interrupt-text-p prompt-text))
+                         (progn
+                           (plist-put current :status 'failed)
+                           (plist-put current :error-kind 'aborted)
+                           (plist-put current :error-code "interrupted")
+                           (plist-put current :error-message prompt-text)
+                           (plist-put current :end-offset rec-end))
+                       (push-current t)
+                       (setq current (magnus-trace--make-turn-builder
+                                      next-index rec-start rec-end
+                                      uuid prompt-text timestamp)
+                             next-index (1+ next-index)))
+                   ;; Internal tool_result user entry keeps current turn in-progress.
+                   (when current
+                     (plist-put current :status 'in-progress)
+                     (plist-put current :end-offset rec-end))))
+                ;; Assistant response, tool call, or API/policy error
+                ((equal type "assistant")
+                 (unless current
+                   (setq current (magnus-trace--make-turn-builder
+                                  next-index rec-start rec-end
+                                  uuid "" timestamp)
+                         next-index (1+ next-index)))
+                 (when (and (stringp uuid) (not (string-empty-p uuid)))
+                   (plist-put current :turn-id uuid))
+                 (let* ((message (alist-get 'message entry))
+                        (stop-reason (and (listp message)
+                                          (alist-get 'stop_reason message)))
+                        (api-error-p (alist-get 'isApiErrorMessage entry))
+                        (err-field (alist-get 'error entry))
+                        (raw-texts (magnus-trace--claude-assistant-raw-texts entry))
+                        (tool-use-p (magnus-trace--claude-assistant-has-tool-use-p
+                                     entry)))
+                   (cond
+                    ((or api-error-p
+                         err-field
+                         (member stop-reason
+                                 '("refusal" "model_context_window_exceeded")))
+                     (let* ((joined-raw (and raw-texts
+                                             (mapconcat #'identity raw-texts "\n")))
+                            (details (magnus-trace--extract-error-details
+                                      err-field stop-reason joined-raw))
+                            (code (or (car details) stop-reason "api_error"))
+                            (msg (or joined-raw (cdr details)
+                                     "Claude assistant turn failed")))
+                       (plist-put current :status 'failed)
+                       (plist-put current :error-code code)
+                       (plist-put current :error-message msg)
+                       (plist-put current :error-kind
+                                  (magnus-trace--classify-error code msg))
+                       (plist-put current :end-offset rec-end)))
+                    (tool-use-p
+                     (dolist (raw raw-texts)
+                       (dolist (vis (magnus-trace--response-texts raw))
+                         (plist-put current :responses
+                                    (cons vis (plist-get current :responses)))))
+                     (plist-put current :status 'in-progress)
+                     (plist-put current :end-offset rec-end))
+                    (t
+                     (dolist (raw raw-texts)
+                       (dolist (vis (magnus-trace--response-texts raw))
+                         (plist-put current :responses
+                                    (cons vis (plist-get current :responses)))))
+                     (when (or (member stop-reason
+                                       '("end_turn" "stop_sequence" "max_tokens"))
+                               raw-texts)
+                       (plist-put current :status 'ok)
+                       (plist-put current :error-kind nil)
+                       (plist-put current :error-code nil)
+                       (plist-put current :error-message nil))
+                     (plist-put current :end-offset rec-end)))))
+                ;; Trailing turn bookkeeping safe to include in turn slice
+                ((member type '("cost-state" "last-prompt"))
+                 (when current
+                   (let ((leaf (alist-get 'leafUuid entry)))
+                     (when (or (equal type "cost-state")
+                               (null leaf)
+                               (equal leaf (plist-get current :turn-id)))
+                       (plist-put current :end-offset rec-end)))))
+                ;; System api_error record while a turn is still open
+                ((and (equal type "system")
+                      current
+                      (eq (plist-get current :status) 'in-progress)
+                      (or (equal (alist-get 'subtype entry) "api_error")
+                          (alist-get 'error entry)))
+                 (let* ((details (magnus-trace--extract-error-details
+                                  (or (alist-get 'error entry) entry)
+                                  (alist-get 'subtype entry)
+                                  (alist-get 'content entry)))
+                        (code (car details))
+                        (msg (cdr details)))
+                   (plist-put current :error-code code)
+                   (plist-put current :error-message msg)
+                   (plist-put current :error-kind
+                              (magnus-trace--classify-error code msg))
+                   (plist-put current :end-offset rec-end)))
+                (t
+                 (when (and current
+                            (eq (plist-get current :status) 'in-progress))
+                   (plist-put current :end-offset rec-end)))))))))
+      (push-current nil))
+    (nreverse turns)))
+
+;;; Antigravity (`agy') transcript turn scanner
+
+(defun magnus-trace--unwrap-agy-user-request (text)
+  "Extract inner user prompt from Antigravity `<USER_REQUEST>' wrapper in TEXT."
+  (if (and (stringp text)
+           (string-match
+            "<USER_REQUEST>\n?\\(\\(?:.\\|\n\\)*?\\)\n?</USER_REQUEST>"
+            text))
+      (string-trim (match-string 1 text))
+    (and (stringp text) (string-trim text))))
+
+(defun magnus-trace--agy-step-id (entry &optional fallback)
+  "Return a stable turn identifier for Antigravity ENTRY, or FALLBACK."
+  (let ((step (alist-get 'step_index entry))
+        (id (or (alist-get 'turn_id entry) (alist-get 'id entry))))
+    (cond
+     ((and (stringp id) (not (string-empty-p id))) id)
+     ((integerp step) (format "agy-step:%d" step))
+     ((and (stringp step) (not (string-empty-p step)))
+      (format "agy-step:%s" step))
+     (t fallback))))
+
+(defun magnus-trace--scan-agy-turns (file &optional include-full-text)
+  "Scan Antigravity `transcript.jsonl' FILE and return chronological turn plists."
+  (let* ((size (file-attribute-size (file-attributes file)))
+         (turns nil)
+         (next-index 1)
+         (current nil))
+    (cl-labels
+        ((push-current
+          (abandon-if-open)
+          (when current
+            (when abandon-if-open
+              (magnus-trace--abandon-unfinished-turn current))
+            (push (magnus-trace--finalize-turn-plist current include-full-text)
+                  turns)
+            (setq current nil))))
+      (magnus-trace--scan-records-with-bounds
+       file 0 size
+       (lambda (rec-start rec-end line)
+         (when-let* ((entry (magnus-trace--parse-turn-json line)))
+           (let ((type (alist-get 'type entry))
+                 (timestamp (or (alist-get 'created_at entry)
+                                (alist-get 'timestamp entry))))
+             (pcase type
+               ("USER_INPUT"
+                (push-current t)
+                (let ((prompt (or (magnus-trace--unwrap-agy-user-request
+                                   (alist-get 'content entry))
+                                  ""))
+                      (tid (magnus-trace--agy-step-id
+                            entry
+                            (and timestamp (format "agy:%s" timestamp)))))
+                  (setq current (magnus-trace--make-turn-builder
+                                 next-index rec-start rec-end
+                                 tid prompt timestamp)
+                        next-index (1+ next-index))))
+               ("PLANNER_RESPONSE"
+                (unless current
+                  (setq current (magnus-trace--make-turn-builder
+                                 next-index rec-start rec-end
+                                 (magnus-trace--agy-step-id entry)
+                                 "" timestamp)
+                        next-index (1+ next-index)))
+                (plist-put current :turn-id
+                           (magnus-trace--agy-step-id
+                            entry (plist-get current :turn-id)))
+                (let* ((err-obj (alist-get 'error entry))
+                       (status (alist-get 'status entry))
+                       (status-up (and (stringp status) (upcase status)))
+                       (tool-calls (alist-get 'tool_calls entry))
+                       (content (alist-get 'content entry)))
+                  (cond
+                   ((or err-obj
+                        (member status-up
+                                '("ERROR" "FAILED" "ABORTED" "CANCELLED")))
+                    (let* ((default-kind
+                            (and (member status-up '("ABORTED" "CANCELLED"))
+                                 'aborted))
+                           (details (magnus-trace--extract-error-details
+                                     err-obj status-up
+                                     (and (stringp content) content)))
+                           (code (or (car details) status-up "planner_error"))
+                           (msg (or (cdr details)
+                                    (and (stringp content)
+                                         (not (string-empty-p
+                                               (string-trim content)))
+                                         (string-trim content))
+                                    "Antigravity turn failed")))
+                      (plist-put current :status 'failed)
+                      (plist-put current :error-code code)
+                      (plist-put current :error-message msg)
+                      (plist-put current :error-kind
+                                 (magnus-trace--classify-error
+                                  code msg default-kind))))
+                   (tool-calls
+                    (when (and (stringp content)
+                               (not (string-empty-p (string-trim content))))
+                      (dolist (vis (magnus-trace--response-texts content))
+                        (plist-put current :responses
+                                   (cons vis (plist-get current :responses)))))
+                    (plist-put current :status 'in-progress))
+                   ((and (stringp content)
+                         (not (string-empty-p (string-trim content)))
+                         (or (null status-up)
+                             (member status-up '("DONE" "COMPLETED" "OK"))))
+                    (dolist (vis (magnus-trace--response-texts content))
+                      (plist-put current :responses
+                                 (cons vis (plist-get current :responses))))
+                    (plist-put current :status 'ok)
+                    (plist-put current :error-kind nil)
+                    (plist-put current :error-code nil)
+                    (plist-put current :error-message nil)))
+                  (plist-put current :end-offset rec-end)))
+               ((or "ERROR" "TURN_ERROR" "SYSTEM_ERROR")
+                (when current
+                  (let* ((details (magnus-trace--extract-error-details
+                                   (or (alist-get 'error entry) entry)
+                                   type
+                                   (or (alist-get 'message entry)
+                                       (alist-get 'content entry))))
+                         (code (or (car details) type))
+                         (msg (or (cdr details) "Antigravity error")))
+                    (plist-put current :status 'failed)
+                    (plist-put current :error-code code)
+                    (plist-put current :error-message msg)
+                    (plist-put current :error-kind
+                               (magnus-trace--classify-error code msg))
+                    (plist-put current :end-offset rec-end))))
+               (_
+                (when current
+                  (plist-put current :end-offset rec-end))))))))
+      (push-current nil))
+    (nreverse turns)))
+
+;;; Public rewind & health trace contract
+
+(defun magnus-trace--readable-regular-file-p (file)
+  "Return expanded FILE when it is a local, non-symlink, readable regular file."
+  (when (and (stringp file)
+             (not (string-empty-p file))
+             (not (file-remote-p file)))
+    (let ((expanded (expand-file-name file)))
+      (when (and (not (file-symlink-p expanded))
+                 (file-regular-p expanded)
+                 (file-readable-p expanded))
+        expanded))))
+
+(defun magnus-trace--resolve-excerpt-file (instance)
+  "Resolve INSTANCE's current or previous session trace file for excerpting."
+  (or (and (magnus-instance-p instance)
+           (magnus-trace--readable-regular-file-p
+            (magnus-trace-resolve-file instance)))
+      (when (and (magnus-instance-p instance)
+                 (null (magnus-instance-session-id instance))
+                 (stringp (magnus-instance-previous-session-id instance))
+                 (not (string-empty-p
+                       (magnus-instance-previous-session-id instance))))
+        (let ((probe (magnus-instance--create
+                      :id (magnus-instance-id instance)
+                      :name (magnus-instance-name instance)
+                      :directory (magnus-instance-directory instance)
+                      :provider (magnus-instance-provider instance)
+                      :session-id
+                      (magnus-instance-previous-session-id instance))))
+          (magnus-trace--readable-regular-file-p
+           (magnus-trace-resolve-file probe))))))
+
+(defun magnus-trace--scan-turns-1 (instance file &optional include-full-text)
+  "Internal implementation of `magnus-trace-scan-turns'.
+When INCLUDE-FULL-TEXT is non-nil, include `:assistant-text' on each plist."
+  (when-let* ((resolved
+               (magnus-trace--readable-regular-file-p
+                (or file
+                    (and (magnus-instance-p instance)
+                         (magnus-trace-resolve-file instance))))))
+    (let ((provider (or (and (magnus-instance-p instance)
+                             (magnus-instance-provider instance))
+                        'claude)))
+      (pcase provider
+        ('codex (magnus-trace--scan-codex-turns resolved include-full-text))
+        ('agy (magnus-trace--scan-agy-turns resolved include-full-text))
+        (_ (magnus-trace--scan-claude-turns resolved include-full-text))))))
+
+(defun magnus-trace-scan-turns (instance &optional file)
+  "Scan conversation turns for INSTANCE (or explicit trace FILE).
+Return a chronological list of 1-based turn plists:
+  (:index N
+   :turn-id STR-OR-NIL
+   :user-text STR
+   :assistant-preview STR-OR-NIL
+   :timestamp STR-OR-NIL
+   :start-offset INT
+   :end-offset INT
+   :status ok|failed|in-progress
+   :error-kind nil|sticky-policy|api-error|aborted
+   :error-code STR-OR-NIL
+   :error-message STR-OR-NIL)
+Return nil when no readable trace file exists."
+  (magnus-trace--scan-turns-1 instance file nil))
+
+(defun magnus-trace-last-healthy-turn (turns)
+  "Return the last chronological turn plist in TURNS with `:status' `ok', or nil.
+TURNS may also be a `magnus-instance', in which case turns are scanned first."
+  (let ((list (if (magnus-instance-p turns)
+                  (magnus-trace-scan-turns turns)
+                turns))
+        (best nil))
+    (dolist (turn list best)
+      (when (eq (plist-get turn :status) 'ok)
+        (setq best turn)))))
+
+(defun magnus-trace-sticky-error-p (turns)
+  "Return sticky provider error info from TURNS, or nil when healthy.
+TURNS is a chronological list of turn plists from `magnus-trace-scan-turns'
+\(or a `magnus-instance').
+
+A session is considered wedged by a sticky error when:
+1. Any failed turn after the last healthy turn has `:error-kind'
+   `sticky-policy', or
+2. Two or more consecutive failed turns after the last healthy turn have
+   `:error-kind' `api-error'.
+
+When sticky, return:
+  (:error-kind KIND
+   :error-code CODE
+   :error-message MESSAGE
+   :failed-turn TURN-PLIST
+   :last-healthy-turn TURN-PLIST-OR-NIL)."
+  (let* ((list (if (magnus-instance-p turns)
+                   (magnus-trace-scan-turns turns)
+                 turns))
+         (last-healthy (magnus-trace-last-healthy-turn list))
+         (healthy-idx (and last-healthy (plist-get last-healthy :index)))
+         (tail (if healthy-idx
+                   (cl-remove-if
+                    (lambda (turn)
+                      (<= (or (plist-get turn :index) 0) healthy-idx))
+                    list)
+                 list))
+         (failed-tail
+          (cl-remove-if-not
+           (lambda (turn) (eq (plist-get turn :status) 'failed))
+           tail)))
+    (when failed-tail
+      (let ((sticky-turn nil)
+            (consec-api 0)
+            (max-consec-api 0)
+            (latest-api-turn nil))
+        (dolist (turn tail)
+          (let ((status (plist-get turn :status))
+                (kind (plist-get turn :error-kind)))
+            (cond
+             ((and (eq status 'failed) (eq kind 'sticky-policy))
+              (setq sticky-turn turn
+                    consec-api 0))
+             ((and (eq status 'failed) (eq kind 'api-error))
+              (setq consec-api (1+ consec-api)
+                    latest-api-turn turn)
+              (when (> consec-api max-consec-api)
+                (setq max-consec-api consec-api)))
+             ((eq status 'failed)
+              (setq consec-api 0)))))
+        (let ((trigger (or sticky-turn
+                           (and (>= max-consec-api 2) latest-api-turn))))
+          (when trigger
+            (list :error-kind (plist-get trigger :error-kind)
+                  :error-code (plist-get trigger :error-code)
+                  :error-message (plist-get trigger :error-message)
+                  :failed-turn trigger
+                  :last-healthy-turn last-healthy)))))))
+
+(defun magnus-trace--utf8-bytes (string)
+  "Return the exact UTF-8 byte length of STRING."
+  (string-bytes (encode-coding-string string 'utf-8-unix)))
+
+(defun magnus-trace--truncate-utf8 (string max-bytes)
+  "Truncate STRING on a character boundary so its UTF-8 encoding <= MAX-BYTES."
+  (if (<= (magnus-trace--utf8-bytes string) max-bytes)
+      string
+    (let* ((suffix "\n…[truncated]")
+           (suffix-bytes (magnus-trace--utf8-bytes suffix))
+           (target (max 0 (- max-bytes suffix-bytes))))
+      (if (zerop target)
+          ""
+        (let ((low 0)
+              (high (length string)))
+          (while (< low high)
+            (let* ((mid (/ (+ low high 1) 2))
+                   (candidate (substring string 0 mid)))
+              (if (<= (magnus-trace--utf8-bytes candidate) target)
+                  (setq low mid)
+                (setq high (1- mid)))))
+          (concat (string-trim-right (substring string 0 low)) suffix))))))
+
+(defun magnus-trace--format-excerpt-turn (turn)
+  "Format one healthy TURN plist into a sanitized Markdown section."
+  (let* ((idx (plist-get turn :index))
+         (ts (magnus-trace--format-time (plist-get turn :timestamp)))
+         (heading (if (and ts (not (string-empty-p ts)))
+                      (format "## Turn #%d [%s]\n\n" idx ts)
+                    (format "## Turn #%d\n\n" idx)))
+         (user-text (string-trim (or (plist-get turn :user-text) "")))
+         (assistant-text
+          (string-trim (or (plist-get turn :assistant-text)
+                           (plist-get turn :assistant-preview)
+                           ""))))
+    (concat heading
+            "### User\n"
+            (if (string-empty-p user-text) "(empty prompt)" user-text)
+            "\n\n### Assistant\n"
+            (if (string-empty-p assistant-text)
+                "(no visible text response)"
+              assistant-text)
+            "\n\n")))
+
+(cl-defun magnus-trace-write-sanitized-excerpt
+    (instance target-file &key max-turn-index max-bytes)
+  "Write a `#o600' UTF-8 sanitized excerpt for INSTANCE to TARGET-FILE.
+Includes only healthy (`:status' `ok') turns whose `:index' is at most
+MAX-TURN-INDEX (or all healthy turns when MAX-TURN-INDEX is nil).  Thinking
+blocks, raw tool payloads, and failed or later turns are strictly excluded.
+Bounds output to MAX-BYTES (default `magnus-trace-excerpt-default-max-bytes'),
+keeping the most recent qualifying turns.  Return expanded TARGET-FILE, or nil
+when no healthy turn qualifies."
+  (unless (and (stringp target-file)
+               (not (string-empty-p target-file))
+               (not (file-remote-p target-file)))
+    (error "Invalid sanitized excerpt target path: %S" target-file))
+  (let ((expanded-target (expand-file-name target-file)))
+    (when (file-symlink-p expanded-target)
+      (error "Refusing to write sanitized trace excerpt through symlink: %s"
+             expanded-target))
+    (let* ((source-file (magnus-trace--resolve-excerpt-file instance))
+           (turns (and source-file
+                       (magnus-trace--scan-turns-1 instance source-file t)))
+           (healthy
+            (cl-remove-if-not
+             (lambda (turn)
+               (and (eq (plist-get turn :status) 'ok)
+                    (or (null max-turn-index)
+                        (<= (plist-get turn :index) max-turn-index))))
+             turns)))
+      (when healthy
+        (let* ((last-idx (plist-get (car (last healthy)) :index))
+               (budget (max 256 (or max-bytes
+                                    magnus-trace-excerpt-default-max-bytes)))
+               (header
+                (format
+                 (concat "# Sanitized Session Excerpt\n\n"
+                         "Healthy conversation turns through turn #%d "
+                         "(thinking blocks, tool payloads, and failed or "
+                         "subsequent turns excluded).\n\n")
+                 last-idx))
+               (omitted-note
+                "_Earlier healthy turns omitted to fit byte budget._\n\n")
+               (header-bytes (magnus-trace--utf8-bytes header))
+               (note-bytes (magnus-trace--utf8-bytes omitted-note))
+               (selected nil)
+               (used-bytes header-bytes)
+               (omitted nil))
+          (dolist (turn (reverse healthy))
+            (let* ((section (magnus-trace--format-excerpt-turn turn))
+                   (sec-bytes (magnus-trace--utf8-bytes section)))
+              (cond
+               ((null selected)
+                (let ((avail (max 64 (- budget header-bytes))))
+                  (push (if (<= sec-bytes avail)
+                            section
+                          (concat (magnus-trace--truncate-utf8 section avail)
+                                  "\n"))
+                        selected)
+                  (setq used-bytes
+                        (+ header-bytes
+                           (magnus-trace--utf8-bytes (car selected))))))
+               ((and (not omitted)
+                     (<= (+ used-bytes sec-bytes note-bytes) budget))
+                (push section selected)
+                (setq used-bytes (+ used-bytes sec-bytes)))
+               (t
+                (setq omitted t)))))
+          (when (and omitted
+                     (> (+ used-bytes note-bytes) budget)
+                     (= (length selected) 1))
+            (let ((avail (max 64 (- budget header-bytes note-bytes))))
+              (setq selected
+                    (list (concat (magnus-trace--truncate-utf8
+                                   (car selected) avail)
+                                  "\n")))))
+          (let* ((dir (file-name-directory expanded-target))
+                 (content (concat header
+                                  (if omitted omitted-note "")
+                                  (apply #'concat selected))))
+            (unless (file-directory-p dir)
+              (make-directory dir t)
+              (set-file-modes dir #o700))
+            (magnus-environment-atomic-write
+             expanded-target content ".magnus-excerpt-" 'utf-8-unix #o600)
+            expanded-target))))))
 
 (provide 'magnus-trace)
 ;;; magnus-trace.el ends here
