@@ -31,6 +31,11 @@
 (declare-function magnus--generate-random-name "magnus" (existing-names))
 (declare-function magnus-status--get-instance-at-point "magnus-status")
 (declare-function magnus-status-refresh "magnus-status")
+(declare-function magnus-trace-scan-turns "magnus-trace" (instance &optional file))
+(declare-function magnus-trace-last-healthy-turn "magnus-trace" (turns))
+(declare-function magnus-trace-sticky-error-p "magnus-trace" (turns))
+(declare-function magnus-trace-write-sanitized-excerpt "magnus-trace"
+                  (instance target-file &key max-turn-index max-bytes))
 
 (defcustom magnus-migrate-default-provider nil
   "Optional preferred destination provider for `magnus-migrate'.
@@ -200,6 +205,37 @@ then any other available interactive provider."
         trace-path))
      "\n\nYou're a new agent, so use your own judgment about how to continue.")))
 
+(defun magnus-migrate--sanitize-trace-for-handoff (source trace-path home)
+  "Return a safe trace path for SOURCE's handoff in successor HOME.
+When TRACE-PATH exhibits a sticky provider error or failed tail turns, write a
+#o600 sanitized excerpt strictly through the last healthy turn into HOME and
+return that path (or nil if no healthy turn exists).  Clean traces pass through."
+  (if (not (and trace-path
+                (fboundp 'magnus-trace-scan-turns)
+                (fboundp 'magnus-trace-sticky-error-p)))
+      trace-path
+    (condition-case err
+        (let* ((turns (magnus-trace-scan-turns source trace-path))
+               (sticky (magnus-trace-sticky-error-p turns))
+               (last-turn (car (last turns)))
+               (failed-tail (and last-turn
+                                 (eq (plist-get last-turn :status) 'failed))))
+          (if (not (or sticky failed-tail))
+              trace-path
+            (let* ((healthy (and (fboundp 'magnus-trace-last-healthy-turn)
+                                 (magnus-trace-last-healthy-turn turns)))
+                   (max-idx (and healthy (plist-get healthy :index))))
+              (when (and (integerp max-idx)
+                         (fboundp 'magnus-trace-write-sanitized-excerpt))
+                (magnus-trace-write-sanitized-excerpt
+                 source
+                 (expand-file-name "predecessor-trace-excerpt.md" home)
+                 :max-turn-index max-idx)))))
+      (error
+       (message "Magnus: omitting trace for %s after scan error: %s"
+                (magnus-instance-name source) (error-message-string err))
+       nil))))
+
 (defun magnus-migrate--stage-handoff (source child-name source-memory trace-path)
   "Create CHILD-NAME's home with `predecessor-memory.md' and `handoff.md'.
 Return (HOME . HANDOFF-TEXT)."
@@ -207,18 +243,20 @@ Return (HOME . HANDOFF-TEXT)."
          (home (expand-file-name
                 (format ".claude/agents/%s" child-name) directory))
          (memory-dest (expand-file-name "predecessor-memory.md" home))
-         (handoff-file (expand-file-name "handoff.md" home))
-         (handoff-text (magnus-migrate--handoff-text
-                        source memory-dest trace-path)))
+         (handoff-file (expand-file-name "handoff.md" home)))
     (when (or (file-exists-p home) (file-symlink-p home))
       (user-error "Successor home already exists: %s" home))
     (make-directory home t)
     (set-file-modes home #o700)
     (condition-case err
-        (progn
+        (let* ((safe-trace (magnus-migrate--sanitize-trace-for-handoff
+                            source trace-path home))
+               (handoff-text (magnus-migrate--handoff-text
+                              source memory-dest safe-trace)))
           (copy-file source-memory memory-dest nil nil nil t)
           (set-file-modes memory-dest #o600)
-          (write-region handoff-text nil handoff-file nil 'silent)
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region handoff-text nil handoff-file nil 'silent))
           (set-file-modes handoff-file #o600)
           (cons home handoff-text))
       ((error quit)

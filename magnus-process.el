@@ -33,6 +33,11 @@
 (declare-function magnus-project-root "magnus")
 (declare-function magnus--agents-index-update "magnus")
 (declare-function magnus-claude--fresh-session-id "magnus-provider-claude")
+(declare-function magnus-trace-scan-turns "magnus-trace" (instance &optional file))
+(declare-function magnus-trace-last-healthy-turn "magnus-trace" (turns))
+(declare-function magnus-trace-sticky-error-p "magnus-trace" (turns))
+(declare-function magnus-trace-write-sanitized-excerpt "magnus-trace"
+                  (instance target-file &key max-turn-index max-bytes))
 (declare-function vterm-send-key "vterm" (key &optional shift meta ctrl))
 
 ;; Variables defined in magnus.el
@@ -413,16 +418,50 @@ Path is <directory>/.claude/agents/<name>/busy."
     (unless (file-directory-p dir)
       (make-directory dir t))))
 
+(defun magnus-process--safe-previous-trace (instance prev-trace)
+  "Return PREV-TRACE when clean, or a sanitized excerpt path for INSTANCE.
+Prevents a fresh session from automatically re-ingesting a raw trace whose tail
+contains a sticky provider error or failed turns."
+  (if (not (and prev-trace
+                (fboundp 'magnus-trace-scan-turns)
+                (fboundp 'magnus-trace-sticky-error-p)))
+      prev-trace
+    (condition-case nil
+        (let* ((turns (magnus-trace-scan-turns instance prev-trace))
+               (sticky (magnus-trace-sticky-error-p turns))
+               (last-turn (car (last turns)))
+               (failed-tail (and last-turn
+                                 (eq (plist-get last-turn :status) 'failed))))
+          (if (not (or sticky failed-tail))
+              prev-trace
+            (let* ((healthy (and (fboundp 'magnus-trace-last-healthy-turn)
+                                 (magnus-trace-last-healthy-turn turns)))
+                   (max-idx (and healthy (plist-get healthy :index))))
+              (when (and (integerp max-idx)
+                         (fboundp 'magnus-trace-write-sanitized-excerpt))
+                (magnus-process--ensure-agent-dir instance)
+                (let ((dir (file-name-directory
+                            (magnus-process--agent-memory-path instance))))
+                  (magnus-trace-write-sanitized-excerpt
+                   instance
+                   (expand-file-name "previous-trace-excerpt.md" dir)
+                   :max-turn-index max-idx))))))
+      (error
+       (message "Magnus: omitting previous trace for %s after scan error"
+                (magnus-instance-name instance))
+       nil))))
+
 (defun magnus-process--onboarding-message (instance &optional summon-context)
   "Generate onboarding message for INSTANCE.
 SUMMON-CONTEXT, if non-nil, is a plist with :sender and :reason.
 Tailors the message for new vs returning agents, and includes
 summon context when the agent was brought back by another agent."
   (let* ((prev-session (magnus-instance-previous-session-id instance))
-         (prev-trace (when prev-session
-                       (magnus-process--session-jsonl-path
-                        (magnus-instance-directory instance)
-                        prev-session))))
+         (raw-trace (when prev-session
+                      (magnus-process--session-jsonl-path
+                       (magnus-instance-directory instance)
+                       prev-session)))
+         (prev-trace (magnus-process--safe-previous-trace instance raw-trace)))
     (magnus-onboarding-prompt instance prev-trace summon-context)))
 
 (defun magnus-process--watch-for-session

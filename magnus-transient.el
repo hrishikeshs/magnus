@@ -207,6 +207,7 @@ review actions."
    (1 "X" "Create Codex agent" magnus-transient-create-codex)
    (1 "G" "Create Antigravity agent" magnus-transient-create-agy)
    (1 "M" "Migrate selected agent" magnus-migrate-dispatch)
+   (1 "W" "Rewind selected agent" magnus-status-rewind)
    (1 "h" "Create headless Claude task" magnus-transient-create-headless)
    (1 "k" "Archive instance" magnus-status-archive)
    (1 "K" "Forget archived instance" magnus-status-forget-archived)
@@ -565,6 +566,7 @@ or the best status-buffer project directory."
    :description magnus-transient--instance-description
    (1 "RET" "Visit" magnus-status-visit)
    (1 "M" "Migrate into a new agent" magnus-migrate-dispatch)
+   (1 "W" "Rewind to earlier turn" magnus-status-rewind)
    (1 "k" "Archive" magnus-status-archive)
    (1 "K" "Forget archived" magnus-status-forget-archived)
    (1 "R" "Resurrect" magnus-status-resurrect-purged)

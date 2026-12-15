@@ -35,6 +35,8 @@
   "Create an Antigravity agent in the selected status row's project." t)
 (autoload 'magnus-migrate-dispatch "magnus-transient"
   "Migrate the selected agent into a fresh identity." t)
+(autoload 'magnus-rewind "magnus-rewind"
+  "Rewind the selected agent to a prior healthy turn." t)
 (declare-function magnus-review-ui-open "magnus-review-ui")
 (declare-function magnus-review-controller-candidate-round
                   "magnus-review-controller" (review))
@@ -344,6 +346,7 @@ user to its actions instead."
     (define-key map (kbd "X") #'magnus-transient-create-codex)
     (define-key map (kbd "G") #'magnus-transient-create-agy)
     (define-key map (kbd "M") #'magnus-migrate-dispatch)
+    (define-key map (kbd "W") #'magnus-status-rewind)
     (define-key map (kbd "k") #'magnus-status-archive)
     (define-key map (kbd "K") #'magnus-status-forget-archived)
     (define-key map (kbd "R") #'magnus-status-resurrect-purged)
@@ -1286,6 +1289,13 @@ Stops the process but preserves the session ID for later resurrection."
           (magnus-coord-nudge-agent instance msg)
           (message "Sent to %s" (magnus-instance-name instance))))
     (magnus-status--selection-error "an agent row" "send it a message")))
+
+(defun magnus-status-rewind ()
+  "Rewind the interactive agent at point to a prior healthy turn."
+  (interactive)
+  (if-let ((instance (magnus-status--get-instance-at-point)))
+      (magnus-rewind instance)
+    (magnus-status--selection-error "an agent row" "rewind its conversation")))
 
 (defun magnus-status-chdir ()
   "Change the working directory of the instance at point."
