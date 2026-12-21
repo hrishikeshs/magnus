@@ -51,6 +51,15 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
   :type 'number
   :group 'magnus)
 
+(defcustom magnus-agy-trust-watch-timeout 600
+  "Seconds to watch for first-time Antigravity workspace trust approval.
+When an Antigravity session starts in a directory not yet listed in
+`settings.json' `trustedWorkspaces', Magnus watches read-only for the
+user to approve workspace trust and then sends an orientation follow-up
+so the agent re-orients inside the attached repository."
+  :type 'number
+  :group 'magnus)
+
 (defconst magnus-agy--session-scan-limit (* 1024 1024)
   "Maximum transcript bytes inspected while identifying a new conversation.")
 
@@ -86,13 +95,84 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
 
 ;;; Conversation discovery
 
+(defun magnus-agy--home-root ()
+  "Return the Antigravity CLI state directory."
+  (or magnus-agy-home
+      (let ((env (getenv "ANTIGRAVITY_HOME")))
+        (and (stringp env) (not (string-empty-p env)) env))
+      (expand-file-name ".gemini/antigravity-cli" "~")))
+
 (defun magnus-agy--brain-root ()
   "Return the root directory containing Antigravity conversation folders."
-  (let ((home (or magnus-agy-home
-                  (let ((env (getenv "ANTIGRAVITY_HOME")))
-                    (and (stringp env) (not (string-empty-p env)) env))
-                  (expand-file-name ".gemini/antigravity-cli" "~"))))
-    (expand-file-name "brain" home)))
+  (expand-file-name "brain" (magnus-agy--home-root)))
+
+(defun magnus-agy--settings-file ()
+  "Return the Antigravity CLI `settings.json' path."
+  (expand-file-name "settings.json" (magnus-agy--home-root)))
+
+(defun magnus-agy--canonical-directory (directory)
+  "Return canonical path for DIRECTORY without trailing slash, or nil."
+  (when (and (stringp directory) (not (string-empty-p directory)))
+    (let ((expanded (expand-file-name directory)))
+      (directory-file-name
+       (or (ignore-errors (file-truename expanded)) expanded)))))
+
+(defun magnus-agy--workspace-trusted-p (directory)
+  "Return non-nil when DIRECTORY is listed in Antigravity `trustedWorkspaces'.
+Reads `settings.json' strictly read-only and never modifies Antigravity state."
+  (let ((target (magnus-agy--canonical-directory directory))
+        (settings (magnus-agy--settings-file)))
+    (when (and target (file-regular-p settings))
+      (condition-case nil
+          (with-temp-buffer
+            (insert-file-contents settings)
+            (goto-char (point-min))
+            (let* ((data (json-parse-buffer
+                          :object-type 'alist
+                          :array-type 'list
+                          :null-object nil
+                          :false-object nil))
+                   (trusted (alist-get 'trustedWorkspaces data)))
+              (and (listp trusted)
+                   (cl-some (lambda (entry)
+                              (equal target
+                                     (magnus-agy--canonical-directory entry)))
+                            trusted))))
+        (error
+         ;; A concurrently written settings.json is retried on the next poll.
+         nil)))))
+
+(defun magnus-agy--untrusted-workspace-instructions (directory)
+  "Return first-turn guidance for untrusted Antigravity workspace DIRECTORY."
+  (format
+   (concat
+    "Target repository: %s.\n"
+    "This directory is not yet in Antigravity's trustedWorkspaces, so "
+    "Antigravity may prompt the user for workspace trust while this first "
+    "turn starts. If your tools only see an empty scratch directory right "
+    "now, do NOT ask the user to manually attach a workspace—briefly reply "
+    "that you are waiting for workspace trust approval for %s, and Magnus "
+    "will nudge you to orient as soon as trust is approved.")
+   directory directory))
+
+(defun magnus-agy--post-trust-nudge (instance)
+  "Return the post-trust orientation nudge for Antigravity INSTANCE."
+  (let ((directory (magnus-instance-directory instance)))
+    (format
+     (concat
+      "[From Magnus]: Workspace trust for %s is now approved and the "
+      "repository is attached. Complete your orientation in %s (read "
+      "applicable project guidance, \".magnus-coord.md\", and "
+      "\".claude/magnus-instructions.md\" when present) and proceed with "
+      "your initial task.")
+     directory directory)))
+
+(defun magnus-agy--combine-extra-instructions (primary secondary)
+  "Combine optional PRIMARY and SECONDARY instruction blocks."
+  (cond
+   ((and primary secondary) (concat primary "\n\n" secondary))
+   (primary primary)
+   (t secondary)))
 
 (defun magnus-agy--transcript-path-for-id (conversation-id)
   "Return the compact transcript JSONL path for CONVERSATION-ID."
@@ -188,6 +268,51 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
   (process-put process 'magnus-agy-capture-timer
                (run-at-time 0.5 0.5 #'magnus-agy--poll-session process)))
 
+(defun magnus-agy--finish-trust-watch (process)
+  "Release first-time workspace trust watch state owned by PROCESS."
+  (magnus-provider-tui-cancel-timer process 'magnus-agy-trust-timer)
+  (process-put process 'magnus-agy-trust-instance nil)
+  (process-put process 'magnus-agy-trust-deadline nil)
+  (process-put process 'magnus-agy-trust-mtime nil))
+
+(defun magnus-agy--poll-workspace-trust (process)
+  "Send an orientation follow-up when PROCESS's workspace becomes trusted."
+  (let ((instance (process-get process 'magnus-agy-trust-instance)))
+    (cond
+     ((or (null instance)
+          (not (magnus-provider-tui-current-process-p process instance)))
+      (magnus-agy--finish-trust-watch process))
+     ((> (float-time) (or (process-get process 'magnus-agy-trust-deadline) 0))
+      (magnus-agy--finish-trust-watch process))
+     (t
+      (let* ((settings (magnus-agy--settings-file))
+             (attrs (and (file-regular-p settings) (file-attributes settings)))
+             (mtime (and attrs (file-attribute-modification-time attrs)))
+             (prev-mtime (process-get process 'magnus-agy-trust-mtime)))
+        (when (and mtime (not (equal mtime prev-mtime)))
+          (process-put process 'magnus-agy-trust-mtime mtime)
+          (when (magnus-agy--workspace-trusted-p
+                 (magnus-instance-directory instance))
+            (magnus-agy--finish-trust-watch process)
+            (condition-case err
+                (magnus-agy-send instance (magnus-agy--post-trust-nudge instance))
+              (error
+               (message "Magnus: post-trust nudge failed for %s: %s"
+                        (magnus-instance-name instance)
+                        (error-message-string err)))))))))))
+
+(defun magnus-agy--watch-for-workspace-trust (process instance)
+  "Watch PROCESS read-only until INSTANCE's directory is trusted by Antigravity."
+  (let* ((settings (magnus-agy--settings-file))
+         (attrs (and (file-regular-p settings) (file-attributes settings)))
+         (mtime (and attrs (file-attribute-modification-time attrs))))
+    (process-put process 'magnus-agy-trust-instance instance)
+    (process-put process 'magnus-agy-trust-mtime mtime)
+    (process-put process 'magnus-agy-trust-deadline
+                 (+ (float-time) magnus-agy-trust-watch-timeout))
+    (process-put process 'magnus-agy-trust-timer
+                 (run-at-time 1.0 1.0 #'magnus-agy--poll-workspace-trust process))))
+
 ;;; Interactive lifecycle
 
 (defun magnus-agy-start (instance &optional initial-message)
@@ -195,15 +320,22 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
   (magnus-provider-tui-start
    magnus-agy--tui-spec instance initial-message
    (lambda (inst msg)
-     (let* ((marker (magnus-provider-tui-launch-marker inst))
+     (let* ((directory (magnus-instance-directory inst))
+            (trusted (magnus-agy--workspace-trusted-p directory))
+            (extra (magnus-agy--combine-extra-instructions
+                    magnus-agy-extra-developer-instructions
+                    (unless trusted
+                      (magnus-agy--untrusted-workspace-instructions directory))))
+            (marker (magnus-provider-tui-launch-marker inst))
             (prompt (magnus-provider-tui-onboarding-prompt
-                     inst msg marker "Antigravity"
-                     magnus-agy-extra-developer-instructions))
+                     inst msg marker "Antigravity" extra))
             (ids-before (magnus-agy--conversation-directories)))
        (magnus-provider-tui-spawn
         magnus-agy--tui-spec inst prompt
         (lambda (proc target)
-          (magnus-agy--watch-for-session proc target marker ids-before)))))))
+          (magnus-agy--watch-for-session proc target marker ids-before)
+          (unless trusted
+            (magnus-agy--watch-for-workspace-trust proc target))))))))
 
 (defun magnus-agy-send (instance text &optional accepted scope)
   "Queue TEXT for serialized delivery through INSTANCE's native TUI."
@@ -222,6 +354,7 @@ When nil, Magnus checks `ANTIGRAVITY_HOME' and then defaults to
   (magnus-provider-tui-stop
    instance force
    (lambda (process)
+     (magnus-agy--finish-trust-watch process)
      (when (and (not (magnus-instance-session-id instance))
                 (process-get process 'magnus-agy-capture-marker))
        (magnus-agy--poll-session process)))))

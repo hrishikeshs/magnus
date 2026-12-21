@@ -173,5 +173,97 @@
                      "approve"))
       (should-not (plist-get done :error)))))
 
+(ert-deftest magnus-agy-detects-trusted-workspaces-and-nudges-after-approval ()
+  (let* ((home (make-temp-file "magnus-agy-trust-" t))
+         (repo (make-temp-file "magnus-agy-repo-" t))
+         (other (make-temp-file "magnus-agy-other-" t))
+         (settings (expand-file-name "settings.json" home))
+         (magnus-agy-home home)
+         (instance (magnus-instances-create repo "bright-lynx" 'agy))
+         (sent nil)
+         (fake-proc (start-process "magnus-agy-fake" nil "sleep" "5")))
+    (unwind-protect
+        (progn
+          ;; Missing settings.json -> untrusted, read-only (does not create file).
+          (should-not (magnus-agy--workspace-trusted-p repo))
+          (should-not (file-exists-p settings))
+
+          ;; Other directory trusted, target repo still untrusted.
+          (with-temp-file settings
+            (insert (json-encode `((trustedWorkspaces . [,other])))))
+          (should (magnus-agy--workspace-trusted-p other))
+          (should-not (magnus-agy--workspace-trusted-p repo))
+
+          ;; Start watching read-only; polling before approval sends nothing.
+          (cl-letf (((symbol-function 'magnus-provider-tui-current-process-p)
+                     (lambda (proc inst)
+                       (and (eq proc fake-proc) (eq inst instance))))
+                    ((symbol-function 'magnus-agy-send)
+                     (lambda (inst text &rest _rest)
+                       (push (cons inst text) sent))))
+            (magnus-agy--watch-for-workspace-trust fake-proc instance)
+            (should (timerp (process-get fake-proc 'magnus-agy-trust-timer)))
+            (magnus-agy--poll-workspace-trust fake-proc)
+            (should (null sent))
+
+            ;; Simulate user approving workspace trust in Antigravity (updating settings.json
+            ;; with a bumped mtime so the mtime cache invalidates deterministically).
+            (with-temp-file settings
+              (insert (json-encode `((trustedWorkspaces . [,other ,repo])))))
+            (set-file-times settings (time-add (current-time) 5))
+            (should (magnus-agy--workspace-trusted-p repo))
+
+            ;; Poll detects approval, sends one post-trust nudge, and cancels watcher.
+            (magnus-agy--poll-workspace-trust fake-proc)
+            (should (= (length sent) 1))
+            (should (eq (caar sent) instance))
+            (should (string-search repo (cdar sent)))
+            (should (string-search "Workspace trust" (cdar sent)))
+            (should-not (process-get fake-proc 'magnus-agy-trust-timer))
+
+            ;; Subsequent poll after cleanup is a no-op (never double-nudges).
+            (magnus-agy--poll-workspace-trust fake-proc)
+            (should (= (length sent) 1))))
+      (ignore-errors (magnus-agy--finish-trust-watch fake-proc))
+      (ignore-errors (delete-process fake-proc))
+      (delete-directory home t)
+      (delete-directory repo t)
+      (delete-directory other t))))
+
+(ert-deftest magnus-agy-start-adds-trust-guidance-only-when-untrusted ()
+  (let* ((home (make-temp-file "magnus-agy-start-" t))
+         (repo (make-temp-file "magnus-agy-start-repo-" t))
+         (settings (expand-file-name "settings.json" home))
+         (magnus-agy-home home)
+         (magnus-agy-executable "agy")
+         (prompts nil)
+         (watch-calls 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find) (lambda (_) "/usr/bin/agy"))
+                  ((symbol-function 'magnus-provider-tui-running-p) (lambda (_) nil))
+                  ((symbol-function 'magnus-instances-update) (lambda (&rest _) nil))
+                  ((symbol-function 'magnus-agy--watch-for-session) (lambda (&rest _) nil))
+                  ((symbol-function 'magnus-agy--watch-for-workspace-trust)
+                   (lambda (&rest _) (setq watch-calls (1+ watch-calls))))
+                  ((symbol-function 'magnus-provider-tui-spawn)
+                   (lambda (_spec inst prompt &optional watch-fn)
+                     (push prompt prompts)
+                     (when watch-fn (funcall watch-fn 'fake-proc inst)))))
+          ;; Untrusted repo: includes trust guidance + starts watcher.
+          (let ((inst1 (magnus-instances-create repo "bright-lynx" 'agy)))
+            (magnus-agy-start inst1 "Ideas"))
+          (should (= watch-calls 1))
+          (should (string-search "trustedWorkspaces" (car prompts)))
+
+          ;; Trusted repo: omits trust guidance + skips watcher.
+          (with-temp-file settings
+            (insert (json-encode `((trustedWorkspaces . [,repo])))))
+          (let ((inst2 (magnus-instances-create repo "quick-lynx" 'agy)))
+            (magnus-agy-start inst2 "Ideas"))
+          (should (= watch-calls 1))
+          (should-not (string-search "trustedWorkspaces" (car prompts))))
+      (delete-directory home t)
+      (delete-directory repo t))))
+
 (provide 'magnus-provider-agy-tests)
 ;;; magnus-provider-agy-tests.el ends here
