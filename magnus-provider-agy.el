@@ -72,11 +72,13 @@ so the agent re-orients inside the attached repository."
 
 (defun magnus-agy--tui-command (instance &optional initial-message)
   "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
-  (let ((session-id (magnus-instance-session-id instance)))
+  (let ((session-id (magnus-instance-session-id instance))
+        (model (magnus-instance-effective-model instance)))
     (mapconcat
      #'shell-quote-argument
      (append (list "exec")
              (magnus-agy--command-prefix)
+             (when model (list "--model" model))
              (when session-id (list "--resume" session-id))
              (when (and (stringp initial-message)
                         (not (string-empty-p initial-message)))

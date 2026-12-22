@@ -35,7 +35,8 @@
   ;; Keep newly persisted slots at the end so existing accessor offsets remain
   ;; stable when users reload Magnus in a long-lived Emacs.
   (kind 'interactive :documentation "Instance kind: interactive or headless.")
-  (predecessor-id nil :documentation "UUID of the predecessor this agent migrated from."))
+  (predecessor-id nil :documentation "UUID of the predecessor this agent migrated from.")
+  (model nil :documentation "Optional explicit model identifier for this instance."))
 
 ;;; Registry
 
@@ -146,6 +147,15 @@ this accessor alone can fall beyond the old vector boundary."
       (magnus-instance-predecessor-id instance)
     (args-out-of-range nil)))
 
+(defun magnus-instance-effective-model (instance)
+  "Return INSTANCE's explicit model string, or nil (safe across hot reloads)."
+  (unless (magnus-instance-p instance)
+    (signal 'wrong-type-argument (list 'magnus-instance-p instance)))
+  (let ((value (condition-case nil
+                   (magnus-instance-model instance)
+                 (args-out-of-range nil))))
+    (and (stringp value) (not (string-empty-p value)) value)))
+
 (defun magnus-instances--validate-name (name)
   "Return display NAME, or signal when it cannot name an agent safely."
   (unless (magnus-instances-valid-name-p name)
@@ -212,13 +222,15 @@ PROPERTIES is a plist of slot names and values."
         (:session-id (setf (magnus-instance-session-id instance) value))
         (:previous-session-id (setf (magnus-instance-previous-session-id instance) value))
         (:purged-at (setf (magnus-instance-purged-at instance) value))
-        (:predecessor-id (setf (magnus-instance-predecessor-id instance) value)))))
+        (:predecessor-id (setf (magnus-instance-predecessor-id instance) value))
+        (:model (setf (magnus-instance-model instance) value)))))
   (run-hooks 'magnus-instances-changed-hook)
   instance)
 
-(defun magnus-instances-create (directory name &optional provider kind)
-  "Create a new instance for DIRECTORY with NAME, PROVIDER, and KIND.
+(defun magnus-instances-create (directory name &optional provider kind model)
+  "Create a new instance for DIRECTORY with NAME, PROVIDER, KIND, and MODEL.
 PROVIDER defaults to `claude' and KIND defaults to `interactive'.
+MODEL is an optional explicit model string; nil uses the provider default.
 Returns the new instance (not yet added to registry)."
   (magnus-instances--validate-name name)
   (magnus-instances--ensure-name-available directory name)
@@ -233,6 +245,7 @@ Returns the new instance (not yet added to registry)."
    :created-at (current-time)
    :provider (or provider 'claude)
    :kind kind
+   :model (and (stringp model) (not (string-empty-p model)) model)
    :status 'stopped))
 
 (defun magnus-instances-clear ()
@@ -249,7 +262,8 @@ Returns the new instance (not yet added to registry)."
 
 (defun magnus-instances-serialize (instance)
   "Serialize INSTANCE to a plist for persistence."
-  (let ((predecessor-id (magnus-instance-effective-predecessor-id instance)))
+  (let ((predecessor-id (magnus-instance-effective-predecessor-id instance))
+        (model (magnus-instance-effective-model instance)))
     (append
      (list :id (magnus-instance-id instance)
            :name (magnus-instance-name instance)
@@ -262,7 +276,9 @@ Returns the new instance (not yet added to registry)."
            :status (magnus-instance-status instance)
            :purged-at (magnus-instance-purged-at instance))
      (when predecessor-id
-       (list :predecessor-id predecessor-id)))))
+       (list :predecessor-id predecessor-id))
+     (when model
+       (list :model model)))))
 
 (defun magnus-instances-deserialize (plist)
   "Deserialize PLIST to an instance."
@@ -284,7 +300,8 @@ Returns the new instance (not yet added to registry)."
    :session-id (plist-get plist :session-id)
    :previous-session-id (plist-get plist :previous-session-id)
    :purged-at (plist-get plist :purged-at)
-   :predecessor-id (plist-get plist :predecessor-id)))
+   :predecessor-id (plist-get plist :predecessor-id)
+   :model (plist-get plist :model)))
 
 (provide 'magnus-instances)
 ;;; magnus-instances.el ends here

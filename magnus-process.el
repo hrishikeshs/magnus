@@ -307,18 +307,24 @@ this call.  Return INSTANCE after successful startup."
          (car magnus-process--transaction-runtime-buffer)
          coordination-snapshot)))))
 
-(defun magnus-process-create (&optional directory name provider initial-message)
+(defun magnus-process--claude-model-args (instance)
+  "Return `--model' CLI arguments for INSTANCE when an explicit model is set."
+  (when-let ((model (magnus-instance-effective-model instance)))
+    (list "--model" model)))
+
+(defun magnus-process-create (&optional directory name provider initial-message model)
   "Create a new agent instance.
 DIRECTORY is the working directory.  If nil, prompts for one.
 NAME is the instance name.  If nil, auto-generates one.
 PROVIDER defaults to `claude', preserving the original vterm behavior.
-INITIAL-MESSAGE is passed to external providers when non-nil."
+INITIAL-MESSAGE is passed to external providers when non-nil.
+MODEL, when non-nil, pins an explicit model identifier for the instance."
   (interactive)
   (let* ((dir (or directory
                   (magnus-process--get-directory)))
          (instance-name (or name
                             (funcall magnus-instance-name-generator dir)))
-         (instance (magnus-instances-create dir instance-name provider)))
+         (instance (magnus-instances-create dir instance-name provider nil model)))
     (magnus-process--create-transaction
      instance
      (lambda (candidate external)
@@ -393,7 +399,8 @@ INITIAL-MESSAGE, when non-nil, is appended to the first-turn onboarding."
          (command
           (magnus-process--claude-command-with-onboarding
            instance
-           (list "--session-id" candidate-session-id)
+           (append (magnus-process--claude-model-args instance)
+                   (list "--session-id" candidate-session-id))
            magnus--summon-context
            initial-message)))
     (magnus-process--spawn-local
@@ -1051,7 +1058,10 @@ Process restart and archive resurrection inject no conversational turn."
   (unless (and (stringp session-id) (not (string-empty-p session-id)))
     (user-error "A Claude session ID is required for transparent resume"))
   (magnus-process--spawn-local
-   instance (magnus-process--claude-command "--resume" session-id)))
+   instance
+   (apply #'magnus-process--claude-command
+          (append (magnus-process--claude-model-args instance)
+                  (list "--resume" session-id)))))
 
 ;;; Instance interaction
 

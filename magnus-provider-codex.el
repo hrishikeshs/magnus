@@ -68,11 +68,13 @@ arriving during startup."
 
 (defun magnus-codex--tui-command (instance &optional initial-message)
   "Return the shell command for INSTANCE and optional INITIAL-MESSAGE."
-  (let ((session-id (magnus-instance-session-id instance)))
+  (let ((session-id (magnus-instance-session-id instance))
+        (model (magnus-instance-effective-model instance)))
     (mapconcat
      #'shell-quote-argument
      (append (list "exec") (magnus-codex--command-prefix)
              (when session-id (list "resume"))
+             (when model (list "--model" model))
              (list "-C" (magnus-instance-directory instance))
              (when session-id (list session-id))
              (when initial-message (list initial-message)))

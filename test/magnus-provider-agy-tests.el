@@ -265,5 +265,26 @@
       (delete-directory home t)
       (delete-directory repo t))))
 
+(ert-deftest magnus-instance-model-persists-and-wires-provider-cli-flags ()
+  (require 'magnus-process)
+  (require 'magnus-provider-codex)
+  (let* ((agy-inst (magnus-instances-create "/tmp/p" "agy-m" 'agy nil "gemini-4-neon-high"))
+         (codex-inst (magnus-instances-create "/tmp/p" "codex-m" 'codex nil "gpt-6.3-astra"))
+         (claude-inst (magnus-instances-create "/tmp/p" "claude-m" 'claude nil "opus"))
+         (restored (magnus-instances-deserialize (magnus-instances-serialize agy-inst))))
+    (should (equal (magnus-instance-effective-model agy-inst) "gemini-4-neon-high"))
+    (should (equal (magnus-instance-effective-model restored) "gemini-4-neon-high"))
+    (let ((magnus-agy-executable "agy")
+          (magnus-codex-executable "codex"))
+      (should (string-search "--model gemini-4-neon-high"
+                             (magnus-agy--tui-command agy-inst "hi")))
+      (should (string-search "--model gpt-6.3-astra"
+                             (magnus-codex--tui-command codex-inst "hi")))
+      (setf (magnus-instance-session-id codex-inst) "sess-1")
+      (should (string-search "resume --model gpt-6.3-astra"
+                             (magnus-codex--tui-command codex-inst nil)))
+      (should (equal (magnus-process--claude-model-args claude-inst)
+                     '("--model" "opus"))))))
+
 (provide 'magnus-provider-agy-tests)
 ;;; magnus-provider-agy-tests.el ends here
